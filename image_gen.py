@@ -21,14 +21,14 @@ _lock = threading.Lock()
 
 # ---------------------------------------------------------------- request detection
 _TRIGGER = re.compile(
-    r"^\s*(?:/(?:imagine|img|draw)\s+|(?:hey\s+)?(?:orion|lyra)?[,\s]*(?:please\s+|can you\s+|could you\s+)?"
+    r"^\s*(?:/(?:imagine|img|draw|nsfw)\s+|(?:hey\s+)?(?:orion|lyra)?[,\s]*(?:please\s+|can you\s+|could you\s+)?"
     r"(?:draw|paint|sketch|render|illustrate|generate|create|make|show me)\s+"
-    r"(?:me\s+)?(?:an?\s+|the\s+)?(?:(?:image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork)\s+(?:of\s+)?)?)",
+    r"(?:me\s+)?(?:an?\s+|the\s+)?(?:(?:(?:exotic|nude|nsfw|18\+|erotic|artistic)\s+)?(?:image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork|art|figure|scene)\s+(?:of\s+)?)?)",
     re.I,
 )
-_SLASH_CMD = re.compile(r"^\s*/(?:imagine|img|draw)\b", re.I)
+_SLASH_CMD = re.compile(r"^\s*/(?:imagine|img|draw|nsfw)\b", re.I)
 _NEEDS_NOUN = re.compile(r"\b(generate|create|make|show me)\b", re.I)
-_IMAGE_NOUN = re.compile(r"\b(image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork)\b", re.I)
+_IMAGE_NOUN = re.compile(r"\b(image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork|art|figure|scene)\b", re.I)
 
 
 def extract_image_prompt(message: str):
@@ -67,6 +67,12 @@ def check_prompt(prompt: str):
     return None
 
 
+_EXOTIC_ART = re.compile(
+    r"\b(nude|nudity|naked|topless|bottomless|nsfw|18\+|exotic|boudoir|sensual|seductive|lingerie|bikini|undress|figure\s+study|artistic\s+nude|erotic|sexy)\b",
+    re.I,
+)
+
+
 # ---------------------------------------------------------------- generation
 def model_present() -> bool:
     return (MODEL_DIR / "model_index.json").exists() and (MODEL_DIR / "unet").exists()
@@ -78,6 +84,9 @@ def generate(prompt: str, steps: int = 4, size: int = 512, seed=None) -> dict:
         return {"ok": False, "error": reason}
     if not model_present():
         return {"ok": False, "error": "Image model isn't downloaded yet."}
+
+    is_mature = bool(_SEXUAL.search(prompt) or _EXOTIC_ART.search(prompt))
+    actual_steps = max(steps, 6) if is_mature else steps
 
     with _lock:
         import torch
@@ -96,15 +105,19 @@ def generate(prompt: str, steps: int = 4, size: int = 512, seed=None) -> dict:
         load_s = time.time() - t0
 
         full_prompt = prompt
-        if _SEXUAL.search(prompt):
-            full_prompt = f"adult, {prompt}"   # bias nudity requests firmly toward adults
+        if is_mature:
+            # Built-in 18+ / exotic art enhancer: anchor adult proportions, skin detail & lighting
+            full_prompt = (
+                f"adult, mature, {prompt}, detailed realistic skin texture, "
+                "natural proportions, dramatic lighting, sharp focus, masterpiece"
+            )
 
         gen = torch.Generator("cpu").manual_seed(seed if seed is not None else int(time.time()) % 2**31)
         t1 = time.time()
         with torch.inference_mode():
             image = pipe(
                 prompt=full_prompt,
-                num_inference_steps=steps,
+                num_inference_steps=actual_steps,
                 guidance_scale=8.0,
                 width=size,
                 height=size,

@@ -44,6 +44,14 @@
   .btn { background: transparent; border: 1px solid var(--line); color: var(--muted); padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 12px; letter-spacing: .06em; }
   .btn:hover, .seg button:hover { color: var(--text); }
   .btn.on { color: var(--accent); border-color: rgba(79, 216, 255, .5); }
+  .ctrl-select {
+    background: rgba(10, 25, 40, 0.85); border: 1px solid var(--line); color: var(--accent);
+    padding: 6px 12px; border-radius: 999px; cursor: pointer; font-size: 12px; letter-spacing: .06em;
+    outline: none; font-family: inherit;
+  }
+  .ctrl-select:hover { border-color: rgba(79, 216, 255, .5); color: #fff; }
+  .ctrl-select.unhinged { border-color: rgba(255, 92, 108, .65); color: var(--err); box-shadow: 0 0 12px rgba(255, 92, 108, .22); }
+  .ctrl-select option { background: #07131f; color: var(--text); }
 
   main { flex: 1; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(320px, 1.1fr); min-height: 0; position: relative; z-index: 1; }
   body.text-only main { grid-template-columns: 1fr; }
@@ -155,10 +163,16 @@
       <button id="mVoice" data-m="voice">🎙️ VOICE HUD</button>
       <button id="mText" data-m="text">💬 TEXT CHAT</button>
     </div>
-    <div class="seg" id="voiceSeg" title="Assistant persona">
+    <div class="seg" id="voiceSeg" title="Assistant voice">
       <button id="vMale" data-g="male">ORION ♂</button>
       <button id="vFemale" data-g="female">LYRA ♀</button>
     </div>
+    <select class="ctrl-select" id="personaSelect" title="Select AI Personality Mode">
+      <option value="composed">🎩 Composed · British Wit</option>
+      <option value="candid">⚡ Candid · Brutally Blunt</option>
+      <option value="unhinged">🔥 Unhinged · Wild &amp; Raw</option>
+      <option value="alluring">✨ Alluring · Bold &amp; Teasing</option>
+    </select>
     <button class="btn" id="speakBtn" title="Speak replies aloud">🔊 VOICE ON</button>
     <button class="btn voice-ctrl" id="micBtn" title="Hands-free listening">🎙 START</button>
     <button class="btn" id="clearBtn" title="Erase conversation memory">CLEAR</button>
@@ -271,6 +285,9 @@ function applySettingsUI() {
   $("mText").classList.toggle("on", uiMode === "text");
   $("vMale").classList.toggle("on", settings.gender === "male");
   $("vFemale").classList.toggle("on", settings.gender === "female");
+  const pVal = settings.personality || "composed";
+  $("personaSelect").value = pVal;
+  $("personaSelect").classList.toggle("unhinged", pVal === "unhinged");
   $("speakBtn").textContent = settings.speak_replies ? "🔊 VOICE ON" : "🔇 VOICE OFF";
   $("speakBtn").classList.toggle("on", settings.speak_replies);
   const n = settings.persona.name.toUpperCase().split("").join(".") + ".";
@@ -291,6 +308,12 @@ document.querySelectorAll("#voiceSeg button").forEach(b => b.onclick = async () 
   await updateSettings({ gender: b.dataset.g });
   if (settings.speak_replies) speak([`${settings.persona.name} online.`]);
 });
+$("personaSelect").onchange = async (e) => {
+  const p = e.target.value;
+  await updateSettings({ personality: p });
+  const label = settings.personalities?.[p] || p;
+  addMsg("sys", `Personality switched to: ${label}`);
+};
 document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = async () => {
   const nextMode = b.dataset.m;
   if (nextMode === "text") {

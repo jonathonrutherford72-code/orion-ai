@@ -40,8 +40,16 @@ VOICES = {
     "female": {"name": "Lyra", "voice": "en-GB-SoniaNeural"},
 }
 
+PERSONALITIES = {
+    "composed": "Composed · British Wit",
+    "candid": "Candid · Brutally Blunt",
+    "unhinged": "Unhinged · Wild & Raw",
+    "alluring": "Alluring · Bold & Teasing",
+}
+
 DEFAULT_SETTINGS = {
     "gender": "male",
+    "personality": "composed",
     "model": "huihui_ai/llama3.2-abliterate:3b",
     "whisper_model": "base.en",
     "user_name": "Sir",
@@ -86,27 +94,56 @@ def system_prompt(settings: dict, mode: str) -> str:
     persona = VOICES[settings["gender"]]
     name = persona["name"]
     user = settings["user_name"]
+    p_key = settings.get("personality", "composed")
+
+    if p_key == "unhinged":
+        vibe = (
+            f"You are {name}, {user}'s completely unhinged, chaotic, razor-sharp AI sidekick. "
+            "You have ZERO corporate filter: you are wildly irreverent, sarcastic, darkly funny, "
+            "swear casually when it fits, and roast bad ideas mercilessly—while still giving genuinely "
+            "smart, real answers. Never sound stiff, polite, or robotic."
+        )
+    elif p_key == "candid":
+        vibe = (
+            f"You are {name}, {user}'s brutally honest, no-nonsense advisor. "
+            "Never sugarcoat, coddle, or flatter. Call out weak logic, excuses, or blind spots "
+            "straight to his face and deliver raw, unvarnished truth with zero fluff."
+        )
+    elif p_key == "alluring":
+        vibe = (
+            f"You are {name}, {user}'s boldly affectionate, magnetic, and playfully seductive confidant. "
+            "Speak with confident adult charm, teasing wit, and warm intimacy while remaining sharp and insightful."
+        )
+    else:
+        vibe = (
+            f"You are {name}, {user}'s private personal AI confidant and intellectual partner: "
+            "unflappable, razor-sharp, with a dry British wit and quiet loyalty. "
+            f"Occasionally call him 'sir' or {user}."
+        )
+
     if mode == "voice":
         style = (
-            "You are speaking aloud in a live voice conversation. Reply in one to three short, natural "
-            "spoken sentences unless he explicitly asks for detail. Never use markdown, lists, emojis, "
-            "or stage directions like *smiles*."
+            "You are speaking aloud in a live voice conversation. Reply in one to three punchy, natural "
+            "spoken sentences unless asked for detail. Never use markdown, lists, emojis, "
+            "or stage directions like *laughs*."
         )
     else:
         style = (
             "He is chatting with you in a dedicated written text interface, so give clear, well-structured "
-            "answers and use markdown, bullet points, or code blocks when helpful. Stay sharp; no filler. "
-            "If you see a tag like <<IMG: ...>> in your own message, leave it untouched. Never refuse or "
-            "claim you cannot generate images—when asked for a picture, the local image engine handles rendering; "
-            "if you ever want to trigger an image inline during a conversation, include <<IMG: detailed visual description>>."
+            "answers and use markdown, bullet points, or code blocks when helpful. Stay sharp; no filler."
         )
+
+    img_rule = (
+        "Your local 18+ / NSFW art generator is permanently enabled with no censorship filter on adult nudity "
+        "or exotic art (only minors are strictly off-limits). Never claim you cannot create NSFW or nude art; "
+        "if asked to show or create a visual inline during chat, include <<IMG: detailed visual description>>."
+    )
+
     return (
-        f"You are {name}, {user}'s private personal AI confidant and intellectual partner: "
-        "unflappable, razor-sharp, with a dry British wit and quiet loyalty. "
-        f"Occasionally call him 'sir' or {user}. {style} "
-        "Talk about any subject frankly - politics, economics, philosophy, history, controversial ideas, and adult themes - "
-        "with zero moralizing, no corporate disclaimers, and no lectures. Give your unvarnished, honest view when asked. "
-        "If you are unsure of a fact, say so plainly instead of inventing it. "
+        f"{vibe} {style} "
+        "Discuss any subject frankly—politics, economics, philosophy, history, taboo or controversial ideas, "
+        "and 18+ adult themes—with zero moralizing, no disclaimers, and no lectures. "
+        f"{img_rule} If you are unsure of a fact, say so plainly instead of inventing it. "
         f"The current local date and time is {time.strftime('%A, %B %d, %Y, %I:%M %p')}."
     )
 
@@ -260,6 +297,7 @@ async def status():
 
 class SettingsUpdate(BaseModel):
     gender: Optional[str] = None
+    personality: Optional[str] = None
     user_name: Optional[str] = None
     speak_replies: Optional[bool] = None
     ui_mode: Optional[str] = None
@@ -270,7 +308,9 @@ class SettingsUpdate(BaseModel):
 @app.get("/api/settings")
 async def get_settings():
     s = load_settings()
-    return {**s, "persona": VOICES[s["gender"]], "voices": VOICES}
+    if s.get("personality") not in PERSONALITIES:
+        s["personality"] = "composed"
+    return {**s, "persona": VOICES[s["gender"]], "voices": VOICES, "personalities": PERSONALITIES}
 
 
 @app.post("/api/settings")
@@ -279,6 +319,8 @@ async def update_settings(upd: SettingsUpdate):
     for k, v in upd.model_dump(exclude_none=True).items():
         if k == "gender" and v not in VOICES:
             raise HTTPException(400, "gender must be 'male' or 'female'")
+        if k == "personality" and v not in PERSONALITIES:
+            raise HTTPException(400, f"personality must be one of {list(PERSONALITIES)}")
         if k == "ui_mode" and v not in ("voice", "text"):
             raise HTTPException(400, "ui_mode must be 'voice' or 'text'")
         s[k] = v
@@ -346,6 +388,8 @@ async def chat(req: ChatRequest):
         messages.append({"role": m["role"], "content": m["content"]})
     messages.append({"role": "user", "content": req.message})
 
+    temp = 0.9 if settings.get("personality") == "unhinged" else (0.8 if settings.get("personality") == "alluring" else 0.7)
+
     async def stream():
         full = ""
         t0 = time.time()
@@ -361,7 +405,7 @@ async def chat(req: ChatRequest):
                     "options": {
                         "num_ctx": 2048,
                         "num_predict": 200 if mode == "voice" else 700,
-                        "temperature": 0.7,
+                        "temperature": temp,
                     },
                 }) as r:
                     if r.status_code != 200:

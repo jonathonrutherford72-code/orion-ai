@@ -5,7 +5,8 @@ A voice-first personal AI that runs on your own Windows PC. Talk to it hands-fre
 - **Brain:** local LLM via [Ollama](https://ollama.com) (`huihui_ai/llama3.2-abliterate:3b`, an uncensored Llama 3.2 3B)
 - **Ears:** local speech-to-text with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (`base.en`) — audio never leaves your machine
 - **Voice:** two British neural voices, **Orion** (male) and **Lyra** (female), via `edge-tts`
-- **Images:** local Stable Diffusion (LCM DreamShaper v7, 4-step, CPU)
+- **Personality Modes:** dropdown selector for **Composed** (British wit), **Candid** (brutally blunt), **Unhinged** (wild, raw & unfiltered), and **Alluring** (bold & teasing)
+- **Images:** local Stable Diffusion (LCM DreamShaper v7, CPU) with 18+ / NSFW artistic & exotic rendering permanently enabled
 
 ## Requirements
 
@@ -66,7 +67,7 @@ This repository contains only ORION's own code. Models are downloaded at setup t
 
 ## Configuration
 
-Settings are saved in `data/settings.json` (created on first run): `user_name`, `gender` (`male`/`female`), `model`, `whisper_model`, `speak_replies`.
+Settings are saved in `data/settings.json` (created on first run): `user_name`, `gender` (`male`/`female`), `personality` (`composed`/`candid`/`unhinged`/`alluring`), `ui_mode` (`voice`/`text`), `model`, `whisper_model`, `speak_replies`.
 
 ## Copyright
 
