@@ -46,7 +46,11 @@
   .btn.on { color: var(--accent); border-color: rgba(79, 216, 255, .5); }
 
   main { flex: 1; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(320px, 1.1fr); min-height: 0; position: relative; z-index: 1; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } }
+  body.text-only main { grid-template-columns: 1fr; }
+  body.text-only .stage { display: none; }
+  body.text-only .voice-ctrl { display: none; }
+  body.text-only .log-panel { border-left: 0; max-width: 960px; width: 100%; margin: 0 auto; border-right: 1px solid var(--line); border-left: 1px solid var(--line); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } body.text-only main { grid-template-rows: 1fr; } }
 
   /* ---------------- reactor orb */
   .stage { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; padding: 20px; }
@@ -121,22 +125,42 @@
   .img-wrap { margin-top: 8px; }
   .img-wrap img { max-width: 100%; width: 384px; border-radius: 8px; border: 1px solid rgba(79, 216, 255, .35); box-shadow: 0 0 24px rgba(79, 216, 255, .15); display: block; }
 
-  form { display: flex; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--line); }
-  form input { flex: 1; background: rgba(0, 0, 0, .35); border: 1px solid var(--line); color: var(--text); border-radius: 10px; padding: 12px 14px; font-size: 14px; outline: none; }
-  form input:focus { border-color: rgba(79, 216, 255, .5); }
-  form button { background: rgba(79, 216, 255, .12); border: 1px solid rgba(79, 216, 255, .4); color: var(--accent); border-radius: 10px; padding: 0 18px; cursor: pointer; letter-spacing: .1em; font-size: 12px; }
+  form { display: flex; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--line); align-items: flex-end; }
+  form textarea, form input {
+    flex: 1; background: rgba(0, 0, 0, .35); border: 1px solid var(--line); color: var(--text);
+    border-radius: 10px; padding: 11px 14px; font-size: 14px; outline: none; font-family: inherit;
+    resize: none; min-height: 44px; max-height: 150px; line-height: 1.4;
+  }
+  form textarea:focus, form input:focus { border-color: rgba(79, 216, 255, .5); }
+  form button {
+    background: rgba(79, 216, 255, .12); border: 1px solid rgba(79, 216, 255, .4); color: var(--accent);
+    border-radius: 10px; padding: 0 16px; height: 44px; cursor: pointer; letter-spacing: .08em; font-size: 12px;
+    white-space: nowrap; transition: all .15s;
+  }
+  form button:hover { background: rgba(79, 216, 255, .24); color: #fff; }
+  form button.img-btn {
+    background: rgba(255, 179, 71, .12); border-color: rgba(255, 179, 71, .45); color: var(--warn);
+  }
+  form button.img-btn:hover { background: rgba(255, 179, 71, .25); color: #fff; }
+  .img-actions { margin-top: 6px; display: flex; gap: 10px; font-size: 11px; }
+  .img-actions a { color: var(--accent); text-decoration: none; opacity: .85; }
+  .img-actions a:hover { opacity: 1; text-decoration: underline; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand" id="brand">O.R.I.O.N.<small>PRIVATE NEURAL SYSTEM · LOCAL · UNFILTERED</small></div>
   <div class="controls">
-    <div class="seg" title="Assistant voice persona">
+    <div class="seg" id="modeSeg" title="Switch between Voice HUD and Full-Screen Text Chat">
+      <button id="mVoice" data-m="voice">🎙️ VOICE HUD</button>
+      <button id="mText" data-m="text">💬 TEXT CHAT</button>
+    </div>
+    <div class="seg" id="voiceSeg" title="Assistant persona">
       <button id="vMale" data-g="male">ORION ♂</button>
       <button id="vFemale" data-g="female">LYRA ♀</button>
     </div>
     <button class="btn" id="speakBtn" title="Speak replies aloud">🔊 VOICE ON</button>
-    <button class="btn" id="micBtn" title="Hands-free listening">🎙 START</button>
+    <button class="btn voice-ctrl" id="micBtn" title="Hands-free listening">🎙 START</button>
     <button class="btn" id="clearBtn" title="Erase conversation memory">CLEAR</button>
   </div>
 </header>
@@ -166,7 +190,8 @@
   <section class="log-panel">
     <div class="log" id="log"></div>
     <form id="textForm" autocomplete="off">
-      <input id="textInput" placeholder="Type instead of speaking…">
+      <textarea id="textInput" rows="1" placeholder="Type a message, or describe an image and click 🎨 GENERATE…"></textarea>
+      <button type="button" class="img-btn" id="imgBtn" title="Generate an image directly from what you typed (or type 'draw ...')">🎨 IMAGE</button>
       <button type="submit">SEND</button>
     </form>
   </section>
@@ -195,22 +220,36 @@ function setState(s, label) {
 
 function escapeHtml(s) { return s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
 function renderText(t) {
-  // minimal markdown: code fences and inline code
-  let html = escapeHtml(t);
+  // clean internal <<IMG: ...>> tags and render minimal markdown
+  const clean = t.replace(/<<IMG:\s*[\s\S]*?>>/g, "").trim();
+  let html = escapeHtml(clean);
   html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, code) => `<pre>${code}</pre>`);
   html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  html = html.replace(/\*([^*\n]+)\*/g, "<i>$1</i>");
   return html;
 }
 
-function addMsg(role, text, meta) {
+function attachImageCard(parentDiv, url, prompt, meta) {
+  const fig = document.createElement("div");
+  fig.className = "img-wrap";
+  fig.innerHTML = `<a href="${url}" target="_blank" title="Open full size"><img src="${url}" alt=""></a>` +
+                  `<div class="img-actions"><a href="${url}" download>⬇ Download PNG</a><a href="${url}" target="_blank">↗ Full Size</a></div>` +
+                  `<div class="meta">${escapeHtml(meta || "")}</div>`;
+  fig.querySelector("img").alt = prompt || "Generated image";
+  parentDiv.appendChild(fig);
+  fig.querySelector("img").onload = () => { logEl.scrollTop = logEl.scrollHeight; };
+}
+
+function addMsg(role, text, meta, imageUrl, imagePrompt) {
   const div = document.createElement("div");
   div.className = "msg " + role;
   if (role === "user" || role === "ai") {
     const who = role === "user" ? (settings?.user_name || "You") : (settings?.persona?.name || "Orion");
     div.innerHTML = `<div class="who">${escapeHtml(who)}</div><div class="body"></div><div class="meta"></div>`;
-    div.querySelector(".body").innerHTML = renderText(text);
+    div.querySelector(".body").innerHTML = renderText(text || "");
     if (meta) div.querySelector(".meta").textContent = meta;
+    if (imageUrl) attachImageCard(div, imageUrl, imagePrompt, "");
   } else {
     if (role === "err") div.className = "msg sys err";
     div.textContent = text;
@@ -226,6 +265,10 @@ async function loadSettings() {
   applySettingsUI();
 }
 function applySettingsUI() {
+  const uiMode = settings.ui_mode || "voice";
+  document.body.classList.toggle("text-only", uiMode === "text");
+  $("mVoice").classList.toggle("on", uiMode === "voice");
+  $("mText").classList.toggle("on", uiMode === "text");
   $("vMale").classList.toggle("on", settings.gender === "male");
   $("vFemale").classList.toggle("on", settings.gender === "female");
   $("speakBtn").textContent = settings.speak_replies ? "🔊 VOICE ON" : "🔇 VOICE OFF";
@@ -233,15 +276,31 @@ function applySettingsUI() {
   const n = settings.persona.name.toUpperCase().split("").join(".") + ".";
   $("brand").firstChild.textContent = n;
   document.title = n;
+  if (uiMode === "text") {
+    $("textInput").placeholder = "Message " + settings.persona.name + "… (Enter to send, Shift+Enter for newline, or click 🎨 IMAGE to render a picture)";
+  } else {
+    $("textInput").placeholder = "Type instead of speaking, or click 🎨 IMAGE to render a picture…";
+  }
 }
 async function updateSettings(patch) {
   const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
   settings = await r.json();
   applySettingsUI();
 }
-document.querySelectorAll(".seg button").forEach(b => b.onclick = async () => {
+document.querySelectorAll("#voiceSeg button").forEach(b => b.onclick = async () => {
   await updateSettings({ gender: b.dataset.g });
-  speak([`${settings.persona.name} online.`]);
+  if (settings.speak_replies) speak([`${settings.persona.name} online.`]);
+});
+document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = async () => {
+  const nextMode = b.dataset.m;
+  if (nextMode === "text") {
+    if (handsFree) await toggleHandsFree();
+    stopSpeaking();
+    await updateSettings({ ui_mode: "text", speak_replies: false });
+    $("textInput").focus();
+  } else {
+    await updateSettings({ ui_mode: "voice", speak_replies: true });
+  }
 });
 $("speakBtn").onclick = () => updateSettings({ speak_replies: !settings.speak_replies });
 $("clearBtn").onclick = async () => {
@@ -302,11 +361,11 @@ function onSpeechFinished() {
 }
 
 // ------------------------------------------------------------------ chat
-async function sendMessage(text, mode) {
+async function sendMessage(text, mode, forceImage = false) {
   busy = true;
   stopSpeaking();
-  addMsg("user", text);
-  setState("thinking", "Thinking...");
+  addMsg("user", forceImage ? `🎨 ${text}` : text);
+  setState("thinking", forceImage ? "Rendering image..." : "Thinking...");
   const aiDiv = addMsg("ai", "");
   const body = aiDiv.querySelector(".body");
   let full = "";
@@ -316,7 +375,7 @@ async function sendMessage(text, mode) {
     const r = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, mode })
+      body: JSON.stringify({ message: text, mode, force_image: forceImage })
     });
     const reader = r.body.getReader();
     const dec = new TextDecoder();
@@ -340,18 +399,15 @@ async function sendMessage(text, mode) {
         } else if (ev.type === "status") {
           setState("thinking", "Rendering image...");
           addMsg("sys", ev.content);
-          if (ev.say) enqueueSpeech(ev.say);
+          if (ev.say && settings.speak_replies) enqueueSpeech(ev.say);
         } else if (ev.type === "image") {
-          const fig = document.createElement("div");
-          fig.className = "img-wrap";
-          fig.innerHTML = `<a href="${ev.url}" target="_blank"><img src="${ev.url}" alt=""></a><div class="meta">${escapeHtml(ev.meta || "")}</div>`;
-          fig.querySelector("img").alt = ev.prompt;
-          aiDiv.appendChild(fig);
-          fig.querySelector("img").onload = () => { logEl.scrollTop = logEl.scrollHeight; };
+          attachImageCard(aiDiv, ev.url, ev.prompt, ev.meta);
         } else if (ev.type === "done") {
-          aiDiv.querySelector(".meta").textContent = `first word ${ev.first_token_s}s · total ${ev.total_s}s`;
-          // Play the ENTIRE completed response as one smooth, fluid voice stream (no pauses between sentences)
-          if ((mode === "voice" || settings.speak_replies) && full.trim()) {
+          if (ev.total_s > 0) {
+            aiDiv.querySelector(".meta").textContent = `first word ${ev.first_token_s}s · total ${ev.total_s}s`;
+          }
+          // Speak completed response only when voice replies are enabled (or in live voice turn with voice on)
+          if (settings.speak_replies && full.trim()) {
             enqueueSpeech(full.trim());
           }
         } else if (ev.type === "error") {
@@ -369,12 +425,41 @@ async function sendMessage(text, mode) {
   if (!playing && audioQueue.length === 0) onSpeechFinished();
 }
 
+const textInputEl = $("textInput");
+function autoResizeInput() {
+  textInputEl.style.height = "auto";
+  textInputEl.style.height = Math.min(150, textInputEl.scrollHeight) + "px";
+}
+textInputEl.addEventListener("input", autoResizeInput);
+textInputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("textForm").requestSubmit();
+  }
+});
+
 $("textForm").onsubmit = (e) => {
   e.preventDefault();
-  const t = $("textInput").value.trim();
+  if (busy) return;
+  const t = textInputEl.value.trim();
   if (!t) return;
-  $("textInput").value = "";
-  sendMessage(t, "text");
+  textInputEl.value = "";
+  autoResizeInput();
+  sendMessage(t, "text", false);
+};
+
+$("imgBtn").onclick = () => {
+  if (busy) return;
+  let prompt = textInputEl.value.trim();
+  if (!prompt) {
+    prompt = window.prompt("Describe the image you want ORION to generate:");
+    if (!prompt || !prompt.trim()) return;
+    prompt = prompt.trim();
+  } else {
+    textInputEl.value = "";
+    autoResizeInput();
+  }
+  sendMessage(prompt, "text", true);
 };
 
 // ------------------------------------------------------------------ microphone + voice activity detection + PTT
@@ -621,10 +706,10 @@ function stopPtt() {
 pttBtn.addEventListener("pointerdown", (e) => { e.preventDefault(); startPtt(); });
 window.addEventListener("pointerup", () => { if (isPttActive) stopPtt(); });
 
-// Keyboard Spacebar PTT (when not typing in text input)
+// Keyboard Spacebar PTT (only in Voice HUD mode when not typing in text input)
 let spaceHeld = false;
 window.addEventListener("keydown", (e) => {
-  if (e.code === "Space" && document.activeElement !== $("textInput") && !spaceHeld) {
+  if (e.code === "Space" && (settings?.ui_mode || "voice") === "voice" && document.activeElement !== $("textInput") && !spaceHeld) {
     spaceHeld = true;
     startPtt();
   }
@@ -669,11 +754,14 @@ orb.onclick = () => {
 (async function boot() {
   await loadSettings();
   const hist = await (await fetch("/api/history")).json();
-  hist.messages.slice(-12).forEach(m => addMsg(m.role === "user" ? "user" : "ai", m.content));
+  hist.messages.slice(-20).forEach(m => addMsg(m.role === "user" ? "user" : "ai", m.content, "", m.image, m.image_prompt));
   const st = await (await fetch("/api/status")).json();
-  if (!st.ollama) addMsg("err", "Ollama isn't running. Start the Ollama app, then refresh.");
-  else if (!st.model_installed) addMsg("err", `Model ${st.model} isn't downloaded yet.`);
-  else addMsg("sys", `${settings.persona.name} online · brain: ${st.model} · ears: whisper ${st.whisper_model}`);
+  if (!st.ollama) addMsg("err", "Ollama isn't running. Start via run.bat or the ORION AI desktop shortcut, then refresh.");
+  else if (!st.model_installed) addMsg("err", `Model ${st.model} isn't downloaded yet. Run setup.bat.`);
+  else {
+    const imgInfo = st.image_model_installed ? " · images: ready" : " · images: model missing";
+    addMsg("sys", `${settings.persona.name} online · brain: ${st.model} · ears: whisper ${st.whisper_model}${imgInfo}`);
+  }
 })();
 </script>
 </body>

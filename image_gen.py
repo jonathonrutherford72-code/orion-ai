@@ -21,13 +21,14 @@ _lock = threading.Lock()
 
 # ---------------------------------------------------------------- request detection
 _TRIGGER = re.compile(
-    r"^\s*(?:hey\s+)?(?:orion|lyra)?[,\s]*(?:please\s+|can you\s+|could you\s+)?"
+    r"^\s*(?:/(?:imagine|img|draw)\s+|(?:hey\s+)?(?:orion|lyra)?[,\s]*(?:please\s+|can you\s+|could you\s+)?"
     r"(?:draw|paint|sketch|render|illustrate|generate|create|make|show me)\s+"
-    r"(?:me\s+)?(?:an?\s+|the\s+)?(?:(?:image|picture|photo|photograph|painting|drawing|portrait|illustration|render)\s+(?:of\s+)?)?",
+    r"(?:me\s+)?(?:an?\s+|the\s+)?(?:(?:image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork)\s+(?:of\s+)?)?)",
     re.I,
 )
+_SLASH_CMD = re.compile(r"^\s*/(?:imagine|img|draw)\b", re.I)
 _NEEDS_NOUN = re.compile(r"\b(generate|create|make|show me)\b", re.I)
-_IMAGE_NOUN = re.compile(r"\b(image|picture|photo|photograph|painting|drawing|portrait|illustration|render)\b", re.I)
+_IMAGE_NOUN = re.compile(r"\b(image|picture|photo|photograph|painting|drawing|portrait|illustration|render|artwork)\b", re.I)
 
 
 def extract_image_prompt(message: str):
@@ -35,8 +36,8 @@ def extract_image_prompt(message: str):
     m = _TRIGGER.match(message)
     if not m:
         return None
-    # "make/create/generate/show me" are too common - require an image noun with them
-    if _NEEDS_NOUN.search(m.group(0)) and not _IMAGE_NOUN.search(m.group(0)):
+    # "make/create/generate/show me" are too common - require an image noun unless using /imagine
+    if not _SLASH_CMD.match(message) and _NEEDS_NOUN.search(m.group(0)) and not _IMAGE_NOUN.search(m.group(0)):
         return None
     prompt = message[m.end():].strip(" .!?")
     return prompt or None

@@ -30,11 +30,11 @@ run.bat
 
 Then open http://127.0.0.1:5000 in Chrome or Edge.
 
+- **🎙️ VOICE HUD / 💬 TEXT CHAT toggle:** switch anytime between the hands-free voice orb HUD and a dedicated, silent full-screen written chat workspace
 - **START** / click the orb: hands-free conversation
 - **Hold Space** or **HOLD TO TALK**: push-to-talk
 - **Esc** or click the orb while it speaks: interrupt
-- Type in the box for longer, written answers
-- Say or type "draw / paint / generate an image of …" to make a picture
+- **🎨 IMAGE button** (or `/imagine ...`, `"draw / paint / generate an image of …"`): generate a picture locally inline in chat, with full-size view and PNG download
 
 ## Performance
 

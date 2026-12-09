@@ -46,6 +46,7 @@ DEFAULT_SETTINGS = {
     "whisper_model": "base.en",
     "user_name": "Sir",
     "speak_replies": True,
+    "ui_mode": "voice",   # "voice" or "text"
 }
 
 HISTORY_TURNS = 8          # messages of history sent to the model (keeps CPU prompt time low)
@@ -93,8 +94,11 @@ def system_prompt(settings: dict, mode: str) -> str:
         )
     else:
         style = (
-            "He typed this message, so you may give a fuller answer and use markdown or code blocks "
-            "when it genuinely helps. Stay concise; no filler."
+            "He is chatting with you in a dedicated written text interface, so give clear, well-structured "
+            "answers and use markdown, bullet points, or code blocks when helpful. Stay sharp; no filler. "
+            "If you see a tag like <<IMG: ...>> in your own message, leave it untouched. Never refuse or "
+            "claim you cannot generate images—when asked for a picture, the local image engine handles rendering; "
+            "if you ever want to trigger an image inline during a conversation, include <<IMG: detailed visual description>>."
         )
     return (
         f"You are {name}, {user}'s private personal AI confidant and intellectual partner: "
@@ -250,6 +254,7 @@ async def status():
         "model": settings["model"],
         "whisper_loaded": _whisper is not None,
         "whisper_model": settings["whisper_model"],
+        "image_model_installed": image_gen.model_present(),
     }
 
 
@@ -257,6 +262,7 @@ class SettingsUpdate(BaseModel):
     gender: Optional[str] = None
     user_name: Optional[str] = None
     speak_replies: Optional[bool] = None
+    ui_mode: Optional[str] = None
     model: Optional[str] = None
     whisper_model: Optional[str] = None
 
@@ -273,6 +279,8 @@ async def update_settings(upd: SettingsUpdate):
     for k, v in upd.model_dump(exclude_none=True).items():
         if k == "gender" and v not in VOICES:
             raise HTTPException(400, "gender must be 'male' or 'female'")
+        if k == "ui_mode" and v not in ("voice", "text"):
+            raise HTTPException(400, "ui_mode must be 'voice' or 'text'")
         s[k] = v
     save_settings(s)
     return await get_settings()
@@ -292,7 +300,8 @@ async def transcribe(request: Request):
 
 class ChatRequest(BaseModel):
     message: str
-    mode: str = "voice"   # "voice" or "text"
+    mode: str = "voice"          # "voice" or "text"
+    force_image: bool = False    # explicit image generation button / /imagine
 
 
 @app.post("/api/chat")
@@ -301,7 +310,7 @@ async def chat(req: ChatRequest):
     history = load_history()
     mode = "text" if req.mode == "text" else "voice"
 
-    img_prompt = image_gen.extract_image_prompt(req.message)
+    img_prompt = req.message.strip() if req.force_image else image_gen.extract_image_prompt(req.message)
     if img_prompt:
         async def image_stream():
             def ev(**kw):
@@ -311,17 +320,23 @@ async def chat(req: ChatRequest):
                 yield ev(type="token", content=refusal)
                 reply = refusal
             else:
-                yield ev(type="status", content=f"Rendering: {img_prompt}", say="Rendering now, sir. On this machine that takes three or four minutes.")
+                say_text = "Rendering now, sir. On this machine that takes three or four minutes." if mode == "voice" else ""
+                yield ev(type="status", content=f"Rendering image: {img_prompt} (takes ~3–4 min on CPU)...", say=say_text)
                 res = await run_image_job(img_prompt, settings["model"])
                 if res["ok"]:
                     yield ev(type="image", url=res["url"], prompt=img_prompt,
                              meta=f"load {res['load_s']}s · render {res['gen_s']}s")
-                    reply = "Done. Here it is."
+                    reply = f"Rendered: *{img_prompt}*" if mode == "text" else "Done. Here it is."
                 else:
                     reply = res["error"]
                 yield ev(type="token", content=reply)
-            history.append({"role": "user", "content": req.message})
-            history.append({"role": "assistant", "content": f"[Generated an image of: {img_prompt}] {reply}"})
+            history.append({"role": "user", "content": req.message, "image": None})
+            history.append({
+                "role": "assistant",
+                "content": reply,
+                "image": res.get("url") if not refusal and res.get("ok") else None,
+                "image_prompt": img_prompt if not refusal and res.get("ok") else None,
+            })
             save_history(history)
             yield ev(type="done", first_token_s=0, total_s=0)
         return StreamingResponse(image_stream(), media_type="text/event-stream")
@@ -372,8 +387,32 @@ async def chat(req: ChatRequest):
             yield f"data: {json.dumps({'type': 'error', 'content': f'Local model error: {e}'})}\n\n"
             return
 
+        img_url = None
+        img_prompt_inline = None
+        tag_match = re.search(r"<<IMG:\s*(.+?)\s*>>", full, flags=re.S)
+        if tag_match:
+            img_prompt_inline = tag_match.group(1).strip()
+            refusal = image_gen.check_prompt(img_prompt_inline)
+            if refusal:
+                yield f"data: {json.dumps({'type': 'error', 'content': refusal})}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'status', 'content': f'Rendering image: {img_prompt_inline} (takes ~3–4 min on CPU)...', 'say': ''})}\n\n"
+                res = await run_image_job(img_prompt_inline, settings["model"])
+                if res["ok"]:
+                    img_url = res["url"]
+                    meta_str = f"load {res['load_s']}s · render {res['gen_s']}s"
+                    yield f"data: {json.dumps({'type': 'image', 'url': img_url, 'prompt': img_prompt_inline, 'meta': meta_str})}\n\n"
+                else:
+                    yield f"data: {json.dumps({'type': 'error', 'content': res['error']})}\n\n"
+
+        clean_full = re.sub(r"<<IMG:\s*.+?\s*>>", "", full, flags=re.S).strip()
         history.append({"role": "user", "content": req.message})
-        history.append({"role": "assistant", "content": full})
+        history.append({
+            "role": "assistant",
+            "content": clean_full or full,
+            "image": img_url,
+            "image_prompt": img_prompt_inline if img_url else None,
+        })
         save_history(history)
         yield f"data: {json.dumps({'type': 'done', 'first_token_s': round(first or 0, 2), 'total_s': round(time.time() - t0, 2)})}\n\n"
 
@@ -381,6 +420,7 @@ async def chat(req: ChatRequest):
 
 
 def clean_for_speech(text: str) -> str:
+    text = re.sub(r"<<IMG:\s*.+?\s*>>", "", text, flags=re.S)
     text = re.sub(r"```.*?```", " (code shown on screen) ", text, flags=re.S)
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"\*+|#+|_{2,}|>+", "", text)
