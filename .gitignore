@@ -1,0 +1,16 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Downloaded model weights (fetched by setup.bat, several GB)
+models/
+
+# Personal data: settings, conversation history, generated images
+data/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
