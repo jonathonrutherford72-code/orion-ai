@@ -1,16 +1,17 @@
-"""Download the local image model (LCM DreamShaper v7) into ./models. Run once via setup.bat."""
+"""Download RealVisXL V5.0 Lightning (SDXL fp16, ~6.5 GB) for Vulkan GPU rendering."""
 from pathlib import Path
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
 
-target = Path(__file__).parent / "models" / "lcm_dreamshaper_v7"
-if (target / "model_index.json").exists() and (target / "unet").exists():
-    print(f"Image model already present at {target}")
+target_dir = Path(__file__).parent / "models" / "realvisxl_v5_lightning"
+target_file = target_dir / "RealVisXL_V5.0_Lightning_fp16.safetensors"
+
+if target_file.exists():
+    print(f"RealVisXL V5.0 Lightning already present at {target_file}")
 else:
-    print("Downloading image model (~4 GB). This can take a while...")
-    snapshot_download(
-        "SimianLuo/LCM_Dreamshaper_v7",
-        local_dir=str(target),
-        ignore_patterns=["safety_checker/*", "*.ckpt", "*.onnx*", "*.msgpack", "*.h5",
-                         "*.png", "*.jpg", "*.gif", "LCM_Dreamshaper_v7_4k.safetensors"],
+    print("Downloading RealVisXL V5.0 Lightning fp16 (~6.5 GB)...")
+    hf_hub_download(
+        repo_id="SG161222/RealVisXL_V5.0_Lightning",
+        filename="RealVisXL_V5.0_Lightning_fp16.safetensors",
+        local_dir=str(target_dir),
     )
-    print(f"Done: {target}")
+    print(f"Done: {target_file}")

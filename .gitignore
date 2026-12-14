@@ -1,16 +1,16 @@
-# Python
+# Virtual environment & Python cache
 venv/
+.venv/
 __pycache__/
 *.pyc
+*.pyo
+*.log
 
-# Downloaded model weights (fetched by setup.bat, several GB)
+# Large local model weights, binaries & external repos
 models/
+bin/
+ComfyUI/
 
-# Personal data: settings, conversation history, generated images
+# Personal user data, history, uploads, generated images & backups
 data/
-
-# OS / editor
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+desktop/
