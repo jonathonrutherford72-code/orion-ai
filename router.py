@@ -9,15 +9,27 @@ from pathlib import Path
 
 # Preferred specialists (matched against installed Ollama model names)
 FLAGSHIP_MODELS = ("my-ai:latest", "hf.co/mradermacher/Qwen3.5-9B-heretic-v2-GGUF:Q3_K_M")
+FAST_CODER_MODELS = (
+    "qwen2.5-coder:7b",
+    "qwen2.5:7b",
+    "my-ai:latest",
+)
 HEAVY_MODELS = (
+    "qwen2.5-coder:7b",
     "huihui_ai/qwen3-abliterated:14b",
     "qwen3:14b",
     "qwen2.5:14b",
     "huihui_ai/qwen3-abliterated:8b",
     "my-ai:latest",
 )
-CODE_MODELS = ("qwen2.5:7b", "my-ai:latest")
-REASONING_MODELS = HEAVY_MODELS
+AGENT_MODELS = FAST_CODER_MODELS + FLAGSHIP_MODELS
+CODE_MODELS = FAST_CODER_MODELS
+REASONING_MODELS = (
+    "huihui_ai/qwen3-abliterated:14b",
+    "qwen3:14b",
+    "qwen2.5:14b",
+    "my-ai:latest",
+)
 FAST_VOICE_MODELS = ("huihui_ai/llama3.2-abliterate:3b", "my-ai:latest")
 VISION_MODELS = ("my-ai:latest", "huihui_ai/qwen2.5-vl-abliterated:3b")
 FAST_VISION_MODELS = ("huihui_ai/qwen2.5-vl-abliterated:3b", "my-ai:latest")
@@ -60,8 +72,10 @@ _LOCAL_FILES_RE = re.compile(
     r"on\s+my\s+(?:desktop|computer|pc|documents|downloads|drive)|"
     r"in\s+my\s+(?:desktop|documents|downloads|folder)|list\s+(?:the\s+)?files|read\s+(?:the\s+)?file|"
     r"search\s+(?:my\s+)?files|what\s+files|edit\s+(?:your|the|this|a)\s+file|write\s+(?:a\s+)?file|"
-    r"create\s+(?:a\s+)?file|modify\s+your|update\s+your|run\s+(?:a\s+)?(?:command|script|powershell)|"
-    r"execute\s+(?:a\s+)?(?:command|script|file))\b",
+    r"create\s+(?:a\s+)?(?:file|folder|script|project|app)|modify\s+(?:your|the|this)|update\s+(?:your|the|this)|"
+    r"run\s+(?:a\s+)?(?:command|script|powershell|test)|execute\s+(?:a\s+)?(?:command|script|file)|"
+    r"fix\s+(?:the|this|my|your)|install\s+\w+|check\s+(?:my|the)\s+(?:files|folder|code|system|pc|computer|logs?)|"
+    r"organize\s+(?:my|the)|clean\s+up\s+(?:my|the)|inspect\s+(?:the|my|your))\b",
     re.I,
 )
 _STYLIZED_ART_RE = re.compile(
@@ -105,10 +119,10 @@ def pick_llm(
         m = _first_available(VISION_MODELS, installed_models) or "my-ai:latest"
         return m, "auto:vision", False
 
-    # 2. Local file / self-code inspection -> flagship tool-calling brain
+    # 2. Local file / system / self-code agentic tasks -> Devstral 24B agent specialist (fallback: flagship)
     if _LOCAL_FILES_RE.search(user_text):
-        m = _first_available(FLAGSHIP_MODELS, installed_models) or "my-ai:latest"
-        return m, "auto:files", False
+        m = _first_available(AGENT_MODELS, installed_models) or "my-ai:latest"
+        return m, "auto:agent", False
 
     # 3. Live web / current events -> flagship tool-calling brain
     if needs_web:

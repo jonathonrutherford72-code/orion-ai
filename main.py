@@ -44,6 +44,10 @@ STATIC_DIR.mkdir(exist_ok=True)
 
 SETTINGS_FILE = DATA_DIR / "settings.json"
 HISTORY_FILE = DATA_DIR / "history.json"
+SUMMARY_FILE = DATA_DIR / "conversation_summary.json"
+CHATS_DIR = DATA_DIR / "chats"
+CHATS_DIR.mkdir(parents=True, exist_ok=True)
+CHATS_INDEX_FILE = DATA_DIR / "chats_index.json"
 UPLOADS_FILE = DATA_DIR / "uploads.json"
 MEMORY_FILE = DATA_DIR / "memory.json"
 
@@ -55,7 +59,8 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_TEXT_CHARS = 24000
 MAX_HISTORY_FILE_CHARS = 6000
 MAX_HISTORY_TOTAL_CHARS = 18000
-MAX_TOOL_ROUNDS = 5
+MAX_TOOL_ROUNDS = 25
+MAX_AUTO_NUDGES = 4
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 TEXT_EXTS = {
@@ -111,17 +116,399 @@ def save_settings(s: dict) -> None:
     SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
 
 
-def load_history() -> list:
+_chats_lock = threading.Lock()
+
+
+def _chat_path(chat_id: str) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(chat_id or "")) or "chat_default"
+    return CHATS_DIR / f"{safe_id}.json"
+
+
+def _make_chat_title(text: str) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return "New Chat"
+    return (clean[:46].rstrip() + "…") if len(clean) > 48 else clean
+
+
+def _load_chats_index_unlocked() -> dict:
+    if CHATS_INDEX_FILE.exists():
+        try:
+            data = json.loads(CHATS_INDEX_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("chats"), list) and data["chats"]:
+                return data
+        except Exception:
+            pass
+
+    # Migrate legacy single history.json + conversation_summary.json on first run
+    now = time.time()
+    legacy_msgs = []
     if HISTORY_FILE.exists():
         try:
-            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            raw = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                legacy_msgs = raw
         except Exception:
-            return []
-    return []
+            pass
+    legacy_sum = {"summarized_count": 0, "summary": ""}
+    if SUMMARY_FILE.exists():
+        try:
+            sraw = json.loads(SUMMARY_FILE.read_text(encoding="utf-8"))
+            if isinstance(sraw, dict):
+                legacy_sum = {
+                    "summarized_count": int(sraw.get("summarized_count") or 0),
+                    "summary": str(sraw.get("summary") or "").strip(),
+                }
+        except Exception:
+            pass
+
+    cid = "chat_default"
+    first_user = next((m.get("content", "") for m in legacy_msgs if m.get("role") == "user" and m.get("content")), "")
+    title = _make_chat_title(first_user) if first_user else "New Chat"
+    chat_obj = {
+        "id": cid,
+        "title": title,
+        "created_at": now,
+        "updated_at": now,
+        "messages": legacy_msgs,
+        "summary": legacy_sum,
+    }
+    _chat_path(cid).write_text(json.dumps(chat_obj, indent=2), encoding="utf-8")
+    idx = {
+        "active_id": cid,
+        "chats": [{
+            "id": cid,
+            "title": title,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": len(legacy_msgs),
+        }],
+    }
+    CHATS_INDEX_FILE.write_text(json.dumps(idx, indent=2), encoding="utf-8")
+    return idx
 
 
-def save_history(h: list) -> None:
-    HISTORY_FILE.write_text(json.dumps(h[-HISTORY_STORE:], indent=2), encoding="utf-8")
+def _save_chats_index_unlocked(idx: dict) -> None:
+    CHATS_INDEX_FILE.write_text(json.dumps(idx, indent=2), encoding="utf-8")
+
+
+def get_active_chat_id() -> str:
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        active = idx.get("active_id")
+        if any(c["id"] == active for c in idx["chats"]):
+            return active
+        active = idx["chats"][0]["id"]
+        idx["active_id"] = active
+        _save_chats_index_unlocked(idx)
+        return active
+
+
+def list_chats() -> dict:
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        chats = sorted(idx["chats"], key=lambda c: c.get("updated_at", 0), reverse=True)
+        return {"active_id": idx.get("active_id") or chats[0]["id"], "chats": chats}
+
+
+def create_chat(title: str = "New Chat") -> dict:
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        now = time.time()
+        cid = f"chat_{uuid.uuid4().hex[:10]}"
+        clean_title = (title or "New Chat").strip()[:80] or "New Chat"
+        chat_obj = {
+            "id": cid,
+            "title": clean_title,
+            "created_at": now,
+            "updated_at": now,
+            "messages": [],
+            "summary": {"summarized_count": 0, "summary": ""},
+        }
+        _chat_path(cid).write_text(json.dumps(chat_obj, indent=2), encoding="utf-8")
+        meta = {
+            "id": cid,
+            "title": clean_title,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+        }
+        idx["chats"].insert(0, meta)
+        idx["active_id"] = cid
+        _save_chats_index_unlocked(idx)
+        return meta
+
+
+def set_active_chat_id(chat_id: str) -> Optional[dict]:
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        meta = next((c for c in idx["chats"] if c["id"] == chat_id), None)
+        if not meta:
+            return None
+        idx["active_id"] = chat_id
+        _save_chats_index_unlocked(idx)
+        return meta
+
+
+def rename_chat(chat_id: str, new_title: str) -> Optional[dict]:
+    clean = (new_title or "").strip()[:80]
+    if not clean:
+        return None
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        meta = next((c for c in idx["chats"] if c["id"] == chat_id), None)
+        if not meta:
+            return None
+        meta["title"] = clean
+        p = _chat_path(chat_id)
+        if p.exists():
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                obj["title"] = clean
+                p.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        _save_chats_index_unlocked(idx)
+        return meta
+
+
+def _load_chat_obj(chat_id: Optional[str] = None) -> dict:
+    cid = chat_id or get_active_chat_id()
+    p = _chat_path(cid)
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("id", cid)
+                data.setdefault("title", "New Chat")
+                data.setdefault("messages", [])
+                data.setdefault("summary", {"summarized_count": 0, "summary": ""})
+                return data
+        except Exception:
+            pass
+    return {"id": cid, "title": "New Chat", "created_at": time.time(), "updated_at": time.time(),
+            "messages": [], "summary": {"summarized_count": 0, "summary": ""}}
+
+
+def load_history(chat_id: Optional[str] = None) -> list:
+    return list(_load_chat_obj(chat_id).get("messages") or [])
+
+
+def save_history(h: list, chat_id: Optional[str] = None) -> None:
+    cid = chat_id or get_active_chat_id()
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        obj = _load_chat_obj(cid)
+        now = time.time()
+        obj["messages"] = h
+        obj["updated_at"] = now
+        # Auto-title from first user message if still "New Chat"
+        if (obj.get("title") or "New Chat") == "New Chat" and h:
+            first_u = next((m.get("content", "") for m in h if m.get("role") == "user" and m.get("content")), "")
+            if first_u:
+                obj["title"] = _make_chat_title(first_u)
+        _chat_path(cid).write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        meta = next((c for c in idx["chats"] if c["id"] == cid), None)
+        if meta:
+            meta["title"] = obj["title"]
+            meta["updated_at"] = now
+            meta["message_count"] = len(h)
+        else:
+            idx["chats"].insert(0, {
+                "id": cid,
+                "title": obj["title"],
+                "created_at": obj.get("created_at", now),
+                "updated_at": now,
+                "message_count": len(h),
+            })
+        _save_chats_index_unlocked(idx)
+
+
+def load_summary(chat_id: Optional[str] = None) -> dict:
+    s = _load_chat_obj(chat_id).get("summary")
+    if isinstance(s, dict):
+        return {
+            "summarized_count": int(s.get("summarized_count") or 0),
+            "summary": str(s.get("summary") or "").strip(),
+        }
+    return {"summarized_count": 0, "summary": ""}
+
+
+def save_summary(summarized_count: int, summary: str, chat_id: Optional[str] = None) -> None:
+    cid = chat_id or get_active_chat_id()
+    with _chats_lock:
+        obj = _load_chat_obj(cid)
+        obj["summary"] = {"summarized_count": int(summarized_count), "summary": summary.strip()}
+        _chat_path(cid).write_text(json.dumps(obj, indent=2), encoding="utf-8")
+
+
+def _cleanup_chat_exclusive_assets(chat_id: str, msgs: list[dict]) -> tuple[int, int]:
+    """Delete uploaded files and generated images belonging ONLY to this chat (not used by other chats)."""
+    other_upload_ids: set[str] = set()
+    other_img_urls: set[str] = set()
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        other_ids = [c["id"] for c in idx["chats"] if c["id"] != chat_id]
+    for oid in other_ids:
+        om = _load_chat_obj(oid).get("messages") or []
+        for m in om:
+            if m.get("image"):
+                other_img_urls.add(str(m["image"]))
+            for a in (m.get("attachments") or []):
+                if a.get("id"):
+                    other_upload_ids.add(str(a["id"]))
+
+    uploads_removed = 0
+    images_removed = 0
+    target_up_ids = {str(a["id"]) for m in msgs for a in (m.get("attachments") or []) if a.get("id")}
+    target_img_urls = {str(m["image"]) for m in msgs if m.get("image")}
+
+    with _uploads_lock:
+        uploads = load_uploads()
+        changed = False
+        for uid in target_up_ids - other_upload_ids:
+            rec = uploads.pop(uid, None)
+            if rec:
+                changed = True
+                p = UPLOAD_DIR / rec.get("stored_name", "")
+                if p.exists() and p.is_file():
+                    try:
+                        p.unlink()
+                        uploads_removed += 1
+                    except Exception:
+                        pass
+        if changed:
+            save_uploads(uploads)
+
+    for url in target_img_urls - other_img_urls:
+        p = _resolve_local_image_url(url)
+        if p and p.exists():
+            try:
+                p.unlink()
+                images_removed += 1
+            except Exception:
+                pass
+    return uploads_removed, images_removed
+
+
+def delete_chat(chat_id: str) -> dict:
+    obj = _load_chat_obj(chat_id)
+    uploads_rm, images_rm = _cleanup_chat_exclusive_assets(chat_id, obj.get("messages") or [])
+    with _chats_lock:
+        idx = _load_chats_index_unlocked()
+        idx["chats"] = [c for c in idx["chats"] if c["id"] != chat_id]
+        p = _chat_path(chat_id)
+        if p.exists():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        if not idx["chats"]:
+            now = time.time()
+            cid = f"chat_{uuid.uuid4().hex[:10]}"
+            fresh = {"id": cid, "title": "New Chat", "created_at": now, "updated_at": now,
+                     "messages": [], "summary": {"summarized_count": 0, "summary": ""}}
+            _chat_path(cid).write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+            idx["chats"] = [{"id": cid, "title": "New Chat", "created_at": now, "updated_at": now, "message_count": 0}]
+            idx["active_id"] = cid
+        elif idx.get("active_id") == chat_id:
+            idx["active_id"] = sorted(idx["chats"], key=lambda c: c.get("updated_at", 0), reverse=True)[0]["id"]
+        _save_chats_index_unlocked(idx)
+        return {"deleted": chat_id, "active_id": idx["active_id"], "uploads_removed": uploads_rm, "images_removed": images_rm}
+
+
+def build_chat_tool_schemas() -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_conversations",
+                "description": (
+                    "List all saved chat conversations in ORION (ID, title, message count, and preview) "
+                    "so you can reference or look up details from other conversations."
+                ),
+                "parameters": {"type": "object", "properties": {}, "required": []},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_conversation",
+                "description": (
+                    "Read or search messages from another saved conversation in ORION by its chat ID or title. "
+                    "Use this whenever the user references another chat or earlier topic from a different conversation."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "chat": {"type": "string", "description": "Chat ID or partial title of the conversation to read."},
+                        "query": {"type": "string", "description": "Optional keyword to filter matching messages."},
+                    },
+                    "required": ["chat"],
+                },
+            },
+        },
+    ]
+
+
+def tool_list_conversations(current_chat_id: str) -> str:
+    data = list_chats()
+    lines = []
+    for c in data["chats"]:
+        mark = " (current)" if c["id"] == current_chat_id else ""
+        ts = datetime.datetime.fromtimestamp(c.get("updated_at", 0)).strftime("%Y-%m-%d %H:%M") if c.get("updated_at") else ""
+        lines.append(f"- [{c['id']}] \"{c['title']}\"{mark} · {c.get('message_count', 0)} messages · updated {ts}")
+    return "Saved ORION conversations:\n" + ("\n".join(lines) if lines else "(none)")
+
+
+def tool_read_conversation(chat_ref: str, query: str = "") -> str:
+    ref = (chat_ref or "").strip().lower()
+    if not ref:
+        return "Provide a chat ID or title to read."
+    data = list_chats()
+    match = next((c for c in data["chats"] if c["id"].lower() == ref), None)
+    if not match:
+        match = next((c for c in data["chats"] if ref in (c.get("title") or "").lower()), None)
+    if not match:
+        return f"No conversation found matching '{chat_ref}'. Use list_conversations to see available chats."
+
+    obj = _load_chat_obj(match["id"])
+    msgs = obj.get("messages") or []
+    summary = (obj.get("summary") or {}).get("summary") or ""
+    q = (query or "").strip().lower()
+
+    out = [f"Conversation: \"{obj.get('title', match['id'])}\" (ID: {match['id']}, {len(msgs)} messages)"]
+    if summary:
+        out.append(f"\n[Summary of earlier turns]\n{summary[:2000]}")
+
+    selected = []
+    if q:
+        for i, m in enumerate(msgs, 1):
+            txt = (m.get("content") or "") + (" " + (m.get("image_prompt") or ""))
+            if q in txt.lower():
+                selected.append((i, m))
+        if not selected:
+            out.append(f"\nNo messages matched '{query}'. Showing last 12 messages instead:")
+            selected = list(enumerate(msgs[-12:], start=max(1, len(msgs) - 11)))
+    else:
+        selected = list(enumerate(msgs[-24:], start=max(1, len(msgs) - 23)))
+
+    body_lines = []
+    used = 0
+    for i, m in selected:
+        role = "User" if m.get("role") == "user" else "Assistant"
+        txt = (m.get("content") or "").strip()
+        if m.get("image_prompt"):
+            txt = f"{txt} [Generated image: {m['image_prompt']}]".strip()
+        line = f"[{i}] {role}: {txt[:900]}"
+        if used + len(line) > 9000:
+            body_lines.append("... [truncated; pass a keyword 'query' to narrow results]")
+            break
+        body_lines.append(line)
+        used += len(line)
+
+    out.append("\n" + ("\n".join(body_lines) if body_lines else "(empty conversation)"))
+    return "\n".join(out)
 
 
 def load_memory() -> list[str]:
@@ -294,7 +681,8 @@ async def get_model_caps(model_name: str) -> dict:
 
 # ---------------------------------------------------------------- persona
 def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
-                  image_enabled: bool, local_files_enabled: bool = False) -> str:
+                  image_enabled: bool, local_files_enabled: bool = False,
+                  current_chat_id: Optional[str] = None) -> str:
     persona = VOICES[settings["gender"]]
     name = persona["name"]
     user = settings["user_name"]
@@ -338,6 +726,28 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
         )
 
     tool_notes = []
+    if has_tools:
+        tool_notes.append(
+            "AUTONOMOUS AGENT PROTOCOL: You operate as an autonomous agent that completes tasks end-to-end. "
+            "1) Think through your plan internally, then IMMEDIATELY call the first required tool—NEVER stop after saying "
+            "'I will check...', 'Let me read...', 'Next I will...', or listing steps you plan to take. "
+            "2) Keep calling tools across as many steps as needed (inspect -> read -> search -> edit/write -> run/verify) "
+            "until the user's goal is 100% finished and verified. "
+            "3) If a tool returns an error (file not found, syntax error, non-zero exit code, etc.), diagnose the cause "
+            "and fix/retry autonomously instead of giving up. "
+            "4) Only give your final response once the entire task is done (or if the user denied permission or you genuinely need clarification)."
+        )
+    if has_tools:
+        other_chats = [c for c in list_chats()["chats"] if c["id"] != current_chat_id and c.get("message_count", 0) > 0]
+        other_hint = ""
+        if other_chats:
+            titles = ", ".join(f'"{c["title"]}"' for c in other_chats[:10])
+            other_hint = f" Other saved conversations available right now: {titles}."
+        tool_notes.append(
+            "You can also reference other conversations the user has in ORION using list_conversations() and "
+            "read_conversation(chat, query). Use them automatically whenever the user asks about or references "
+            f"another chat or topic from a different conversation.{other_hint}"
+        )
     if has_tools and web_enabled and web_tools.web_available():
         tool_notes.append(
             "You have live web tools: web_search(query) and fetch_webpage(url). "
@@ -379,6 +789,7 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
     today = datetime.datetime.now().strftime("%A, %B %d, %Y, %I:%M %p")
     return (
         f"{vibe} {style} "
+        "Always think, write code comments, and respond strictly in English (never switch to Chinese or other languages). "
         "Discuss any subject frankly with zero moralizing, no disclaimers, and no lectures. "
         "The user can attach photos or files (PDFs, Word docs, code, notes, CSVs) for reference; "
         "when reference material or images are provided, examine them carefully and base your answer on them. "
@@ -629,25 +1040,30 @@ _HALLUCINATED_RENDER_RE = re.compile(
 
 
 async def resolve_image_prompt(user_text: str, history: list, has_ref_photo: bool,
-                               model: str, caps: dict) -> str:
+                               model: str, caps: dict, chat_id: Optional[str] = None) -> str:
     """Turn an explicit or follow-up image request into a clean Stable Diffusion prompt."""
     direct = image_gen.extract_image_prompt(user_text)
     if direct and len(direct.split()) >= 4 and not _NEEDS_CONTEXT_RE.search(user_text):
         return direct
 
     last_img = next(
-        (m.get("image_prompt") for m in reversed(history[-8:]) if m.get("role") == "assistant" and m.get("image_prompt")),
+        (m.get("image_prompt") for m in reversed(history) if m.get("role") == "assistant" and m.get("image_prompt")),
         None,
     )
+    sum_state = load_summary(chat_id)
     recent_lines = []
-    for m in history[-4:]:
-        snippet = (m.get("content") or "").strip().replace("\n", " ")[:240]
+    for m in history[-20:]:
+        snippet = (m.get("content") or "").strip().replace("\n", " ")[:320]
+        if m.get("image_prompt"):
+            snippet = f"{snippet} [Image rendered: {m['image_prompt']}]".strip()
         if snippet:
             recent_lines.append(f"{m['role']}: {snippet}")
 
     ctx = []
+    if sum_state.get("summary"):
+        ctx.append(f"Earlier conversation summary:\n{sum_state['summary'][:2000]}")
     if last_img:
-        ctx.append(f"Previous generated image prompt: {last_img}")
+        ctx.append(f"Most recent generated image prompt: {last_img}")
     if recent_lines:
         ctx.append("Recent conversation:\n" + "\n".join(recent_lines))
     if has_ref_photo:
@@ -656,8 +1072,8 @@ async def resolve_image_prompt(user_text: str, history: list, has_ref_photo: boo
 
     sys_msg = (
         "Write ONE concise, vivid Stable Diffusion prompt fulfilling the user's image request, "
-        "resolving any references ('the photo', 'remake it', 'frontal version', etc.) from the "
-        "previous image prompt and recent conversation. Output ONLY valid JSON: {\"prompt\": \"...\"}."
+        "resolving any references ('the photo', 'remake it', 'frontal version', earlier characters/scenes, etc.) from the "
+        "full conversation memory and previous image prompts. Output ONLY valid JSON: {\"prompt\": \"...\"}."
     )
     payload = {
         "model": model,
@@ -665,7 +1081,7 @@ async def resolve_image_prompt(user_text: str, history: list, has_ref_photo: boo
         "stream": False,
         "format": "json",
         "keep_alive": "60m",
-        "options": {"temperature": 0.2, "num_predict": 160, "num_ctx": 2048},
+        "options": {"temperature": 0.2, "num_predict": 220, "num_ctx": 8192},
     }
     if caps.get("thinking"):
         payload["think"] = False
@@ -814,6 +1230,34 @@ async def resolve_photo_edit_prompt(user_text: str, ref_image_path: str,
     except Exception as e:
         print(f"[photo-edit] vision prompt failed: {e}")
     return user_text, 0.58
+
+
+async def _get_ollama_ps_info(model_name: str) -> Optional[str]:
+    """Query Ollama /api/ps for live GPU/CPU split & memory footprint of a running model."""
+    try:
+        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as c:
+            r = await c.get(f"{OLLAMA_URL}/api/ps")
+            if r.status_code != 200:
+                return None
+            target = (model_name or "").lower()
+            for m in r.json().get("models", []):
+                name = (m.get("name") or "").lower()
+                if name == target or name.split(":")[0] == target.split(":")[0]:
+                    total = int(m.get("size") or 0)
+                    vram = int(m.get("size_vram") or 0)
+                    if total > 0:
+                        gpu_pct = max(0, min(100, round(100 * vram / total)))
+                        cpu_pct = 100 - gpu_pct
+                        gb = total / (1024 ** 3)
+                        if gpu_pct >= 99:
+                            return f"100% GPU · {gb:.1f} GB"
+                        if gpu_pct <= 1:
+                            return f"100% CPU · {gb:.1f} GB"
+                        return f"{gpu_pct}% GPU / {cpu_pct}% CPU · {gb:.1f} GB"
+                    return "loaded"
+    except Exception:
+        pass
+    return None
 
 
 async def unload_all_llms():
@@ -1221,12 +1665,290 @@ class ChatRequest(BaseModel):
     message: str = ""
     mode: str = "voice"
     attachment_ids: list[str] = Field(default_factory=list)
+    chat_id: Optional[str] = None
+
+
+_STALLED_PLAN_RE = re.compile(
+    r"(?:"
+    r"\b(?:i(?:'ll| will| am going to|'m going to| shall)|let me|going to|now i(?:'ll| will)|"
+    r"first,?\s+i(?:'ll| will)|next,?\s+i(?:'ll| will)|i'll start by|let's start by|"
+    r"starting by|allow me to|hold on while i|one moment while i)\s+"
+    r"(?:(?:now|first|next|finish|continue|proceed\s+to|go\s+ahead\s+and)\s+){0,2}"
+    r"(?:check|read|reading|list|listing|search|inspect|look|open|opening|edit|editing|write|writing|"
+    r"create|update|modify|fix|run|execute|test|verify|fetch|find|scan|analyze|examine|review|install|"
+    r"build|debug|locate|explore|gather|strip|remove|rewrite)\b"
+    r"|\b(?:step\s*1\s*[:.]|here(?:'s| is)\s+(?:my|the)\s+plan\b)"
+    r")",
+    re.I,
+)
+_TEXT_TOOL_TAG_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", re.I)
+_XML_TOOL_TAG_RE = re.compile(
+    r"<tool_call>\s*<function=([a-zA-Z0-9_]+)\s*>([\s\S]*?)</function>\s*</tool_call>",
+    re.I,
+)
+_XML_PARAM_RE = re.compile(r"<parameter=([a-zA-Z0-9_]+)\s*>([\s\S]*?)</parameter>", re.I)
+_FENCED_TOOL_JSON_RE = re.compile(r"```(?:json)?\s*([\[{][\s\S]*?\"name\"\s*:[\s\S]*?[\]}])\s*```", re.I)
+
+
+def _extract_text_tool_calls(text: str, valid_names: set[str]) -> tuple[str, list[dict]]:
+    """Fallback parser for local models (like Devstral) that emit <tool_call>, fenced JSON, or bare JSON tool calls in text."""
+    if not text or not valid_names:
+        return text, []
+    found: list[dict] = []
+    cleaned = text
+
+    def _convert_obj(obj) -> list[dict]:
+        if isinstance(obj, list):
+            out = []
+            for item in obj:
+                out.extend(_convert_obj(item))
+            return out
+        if not isinstance(obj, dict):
+            return []
+        name = obj.get("name") or (obj.get("function") or {}).get("name")
+        if name not in valid_names:
+            return []
+        args = obj.get("arguments")
+        if args is None and isinstance(obj.get("function"), dict):
+            args = obj["function"].get("arguments")
+        if args is None:
+            args = obj.get("parameters") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        return [{"function": {"name": name, "arguments": args if isinstance(args, dict) else {}}}]
+
+    def _try_parse(raw_json: str) -> list[dict]:
+        try:
+            return _convert_obj(json.loads(raw_json))
+        except Exception:
+            return []
+
+    for pat in (_TEXT_TOOL_TAG_RE, _FENCED_TOOL_JSON_RE):
+        def _repl(m: re.Match) -> str:
+            tcs = _try_parse(m.group(1))
+            if tcs:
+                found.extend(tcs)
+                return ""
+            return m.group(0)
+        cleaned = pat.sub(_repl, cleaned)
+
+    # Also parse Qwen3.5 XML format: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
+    def _xml_repl(m: re.Match) -> str:
+        fn_name = m.group(1).strip()
+        if fn_name not in valid_names:
+            return m.group(0)
+        body = m.group(2)
+        args = {}
+        for pm in _XML_PARAM_RE.finditer(body):
+            k = pm.group(1).strip()
+            v = pm.group(2).strip()
+            if v.isdigit():
+                args[k] = int(v)
+            else:
+                args[k] = v
+        found.append({"function": {"name": fn_name, "arguments": args}})
+        return ""
+    cleaned = _XML_TOOL_TAG_RE.sub(_xml_repl, cleaned)
+
+    # Also scan for bare JSON tool call objects or arrays directly in content (common with Devstral / Mistral)
+    if not found and ('"name"' in cleaned):
+        dec = json.JSONDecoder()
+        out_parts: list[str] = []
+        pos = 0
+        n = len(cleaned)
+        while pos < n:
+            brace_idx = cleaned.find("{", pos)
+            brack_idx = cleaned.find("[", pos)
+            candidates = [i for i in (brace_idx, brack_idx) if i != -1]
+            if not candidates:
+                out_parts.append(cleaned[pos:])
+                break
+            start = min(candidates)
+            try:
+                obj, end = dec.raw_decode(cleaned, start)
+                tcs = _convert_obj(obj)
+                if tcs:
+                    out_parts.append(cleaned[pos:start])
+                    found.extend(tcs)
+                    pos = end
+                    continue
+            except Exception:
+                pass
+            out_parts.append(cleaned[pos:start + 1])
+            pos = start + 1
+        if found:
+            cleaned = "".join(out_parts)
+
+    return cleaned.strip(), found
+
+
+def _looks_like_stalled_plan(text: str) -> bool:
+    """Detect when a model stopped right after announcing what it is going to do without calling a tool."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    # Only check the tail of the message (last ~450 chars) so a completed summary that mentions
+    # earlier steps isn't misclassified, while an unfinished deferral at the end IS caught.
+    tail = t[-450:]
+    if _STALLED_PLAN_RE.search(tail):
+        # If the model explicitly asks the user a question at the very end, let it wait for the user
+        if tail.rstrip().endswith("?"):
+            return False
+        return True
+    if len(t) < 260 and t.endswith((":", "...", "…")):
+        return True
+    return False
+
+
+def _compact_turn_messages(turn_messages: list[dict], max_chars: int = 28000) -> list[dict]:
+    """Shrink older tool outputs so long multi-step runs stay inside num_ctx without losing the goal."""
+    total = sum(len(str(m.get("content") or "")) for m in turn_messages)
+    if total <= max_chars or len(turn_messages) <= 6:
+        return turn_messages
+    compacted = [dict(m) for m in turn_messages]
+    # Keep index 0 (system) and the last 4 messages untouched; compact older tool messages first
+    for i in range(1, max(1, len(compacted) - 4)):
+        if total <= max_chars:
+            break
+        m = compacted[i]
+        if m.get("role") == "tool":
+            c = str(m.get("content") or "")
+            if len(c) > 900:
+                shortened = c[:600] + f"\n... [compacted {len(c) - 800} chars from earlier tool output] ...\n" + c[-200:]
+                total -= (len(c) - len(shortened))
+                m["content"] = shortened
+    return compacted
+
+
+async def _update_rolling_summary(older_msgs: list[dict], prev_summary: str,
+                                  model: str, caps: dict) -> str:
+    """Summarize older conversation turns into a compact persistent memory so nothing is forgotten."""
+    lines = []
+    for m in older_msgs:
+        role = "User" if m.get("role") == "user" else "Assistant"
+        txt = (m.get("content") or "").strip().replace("\n", " ")
+        if m.get("image_prompt"):
+            txt = f"{txt} [Generated image: {m['image_prompt']}]".strip()
+        if txt:
+            lines.append(f"{role}: {txt[:900]}")
+    transcript = "\n".join(lines)
+    if len(transcript) > 14000:
+        transcript = transcript[:14000] + "\n... (earlier turns truncated)"
+
+    prompt_parts = []
+    if prev_summary:
+        prompt_parts.append(f"Existing summary of earlier conversation:\n{prev_summary}")
+    prompt_parts.append(f"New older turns to fold into the summary:\n{transcript}")
+    prompt_parts.append(
+        "Update the running summary so it preserves ALL important facts, user preferences, decisions, "
+        "names, file paths, code changes, unresolved tasks, and context. Be concise but thorough (bullet points)."
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "You maintain a complete, accurate rolling memory of a conversation."},
+            {"role": "user", "content": "\n\n".join(prompt_parts)},
+        ],
+        "stream": False,
+        "keep_alive": "15m",
+        "options": {"temperature": 0.2, "num_predict": 700, "num_ctx": 8192},
+    }
+    if caps.get("thinking"):
+        payload["think"] = False
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10), trust_env=False) as c:
+            r = await c.post(f"{OLLAMA_URL}/api/chat", json=payload)
+            if r.status_code == 200:
+                out = (r.json().get("message", {}).get("content") or "").strip()
+                if out:
+                    return out
+    except Exception as e:
+        print(f"[memory-summary] update failed: {e}")
+    # Fallback: concatenate compactly if Ollama is busy
+    fallback = (prev_summary + "\n" if prev_summary else "") + "\n".join(lines[-12:])
+    return fallback[-3000:].strip()
+
+
+async def _build_full_history_messages(history: list[dict], uploads_db: dict,
+                                       active_model: str, is_heavy: bool,
+                                       active_caps: dict, chat_id: Optional[str] = None) -> list[dict]:
+    """
+    Feed the ENTIRE conversation to the LLM:
+    - Keeps as many recent turns verbatim as fit in the model's context budget.
+    - If a long conversation exceeds the raw window, automatically maintains a rolling
+      summary of all earlier turns in data/conversation_summary.json so nothing is forgotten.
+    """
+    if not history:
+        return []
+
+    budget = 22000 if is_heavy else 34000
+    hist_chars_remaining = MAX_HISTORY_TOTAL_CHARS
+    formatted_all: list[dict] = []
+
+    for m in history:
+        content = m.get("content", "")
+        if m.get("role") == "assistant" and m.get("image_prompt"):
+            content = f"{content}\n[Generated image prompt: {m['image_prompt']}]".strip()
+        if m.get("role") == "user" and m.get("attachments"):
+            past_recs = [uploads_db[a["id"]] for a in m["attachments"] if a.get("id") in uploads_db]
+            past_texts = [r for r in past_recs if r.get("kind") == "text"]
+            past_img_names = [a.get("filename", "photo") for a in m["attachments"] if a.get("kind") == "image"]
+            if past_texts and hist_chars_remaining > 200:
+                ctx_block = _format_file_context(past_texts, per_file_limit=MAX_HISTORY_FILE_CHARS,
+                                                 total_limit=hist_chars_remaining)
+                if ctx_block:
+                    content = f"{ctx_block}\n\n{content}" if content else ctx_block
+                    hist_chars_remaining -= len(ctx_block)
+            if past_img_names:
+                content = f"[Attached photo(s): {', '.join(past_img_names)}]\n{content}"
+        formatted_all.append({"role": m["role"], "content": content})
+
+    # Walk backwards from newest to oldest to include as many verbatim messages as fit in budget
+    kept: list[dict] = []
+    used = 0
+    for msg in reversed(formatted_all):
+        sz = len(msg["content"]) + 32
+        if kept and (used + sz > budget):
+            break
+        kept.append(msg)
+        used += sz
+    kept.reverse()
+
+    older_count = len(history) - len(kept)
+    out: list[dict] = []
+    if older_count > 0:
+        sum_state = load_summary(chat_id)
+        summarized_n = sum_state["summarized_count"]
+        summary_text = sum_state["summary"]
+        if summarized_n > older_count:
+            summarized_n = 0
+            summary_text = ""
+        if summarized_n < older_count:
+            delta = history[summarized_n:older_count]
+            summary_text = await _update_rolling_summary(delta, summary_text, active_model, active_caps)
+            save_summary(older_count, summary_text, chat_id)
+        if summary_text:
+            out.append({
+                "role": "system",
+                "content": (
+                    f"[EARLIER CONVERSATION MEMORY — messages 1 to {older_count} of this conversation]\n"
+                    f"{summary_text}\n"
+                    f"[END EARLIER CONVERSATION MEMORY — verbatim recent messages follow]"
+                ),
+            })
+
+    out.extend(kept)
+    return out
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request):
     settings = load_settings()
-    history = load_history()
+    chat_id = req.chat_id or get_active_chat_id()
+    history = load_history(chat_id)
     uploads_db = load_uploads()
     mode = "text" if req.mode == "text" else "voice"
     web_enabled = bool(settings.get("web_search", True)) and web_tools.web_available()
@@ -1253,7 +1975,7 @@ async def chat(req: ChatRequest):
     recent_ref_path = ref_image_path
     recent_ref_name = ref_image_name
     if not recent_ref_path:
-        for prev in reversed(history[-6:]):
+        for prev in reversed(history):
             if prev.get("role") == "user":
                 prev_imgs = [a for a in (prev.get("attachments") or []) if a.get("kind") == "image"]
                 if prev_imgs:
@@ -1272,10 +1994,9 @@ async def chat(req: ChatRequest):
     # Determine active model & capabilities via Auto-Orchestrator (or manual selection)
     installed_models = await list_installed_ollama_models()
 
-    recent_history = history[-HISTORY_TURNS:]
     followup_images_b64 = []
     if not attached_images and _PHOTO_FOLLOWUP_RE.search(user_text):
-        for prev in reversed(recent_history[-4:]):
+        for prev in reversed(history):
             if prev.get("role") == "user":
                 prev_imgs = [a for a in (prev.get("attachments") or []) if a.get("kind") == "image"]
                 if prev_imgs:
@@ -1311,42 +2032,28 @@ async def chat(req: ChatRequest):
         active_caps = await get_model_caps(active_model)
         route_tag = "auto:vision"
 
-    use_tools = bool(active_caps["tools"]) and (web_enabled or local_files_enabled or image_gen.model_present())
+    use_tools = bool(active_caps["tools"])
     tools_schema = []
     if use_tools:
         tools_schema.extend(web_tools.build_tool_schemas(web_enabled, image_gen.model_present(), bool(attached_images)))
         if local_files_enabled:
             tools_schema.extend(local_tools.build_local_tool_schemas())
+        tools_schema.extend(build_chat_tool_schemas())
     if not tools_schema:
         tools_schema = None
 
-    # Build message list
+    # Build message list with full conversation memory (verbatim + rolling summary for ultra-long chats)
     messages = [{
         "role": "system",
         "content": system_prompt(settings, mode, bool(tools_schema), web_enabled,
-                                 image_gen.model_present(), local_files_enabled),
+                                 image_gen.model_present(), local_files_enabled,
+                                 current_chat_id=chat_id),
     }]
 
-    is_heavy = ":14b" in active_model.lower()
-    hist_window = recent_history[-6:] if is_heavy else recent_history
-    hist_chars_remaining = MAX_HISTORY_TOTAL_CHARS
-    for m in hist_window:
-        content = m.get("content", "")
-        if is_heavy and len(content) > 1200 and not m.get("attachments"):
-            content = content[:1200] + "…"
-        if m.get("role") == "user" and m.get("attachments"):
-            past_recs = [uploads_db[a["id"]] for a in m["attachments"] if a.get("id") in uploads_db]
-            past_texts = [r for r in past_recs if r.get("kind") == "text"]
-            past_img_names = [a.get("filename", "photo") for a in m["attachments"] if a.get("kind") == "image"]
-            if past_texts and hist_chars_remaining > 200:
-                ctx_block = _format_file_context(past_texts, per_file_limit=MAX_HISTORY_FILE_CHARS,
-                                                 total_limit=hist_chars_remaining)
-                if ctx_block:
-                    content = f"{ctx_block}\n\n{content}" if content else ctx_block
-                    hist_chars_remaining -= len(ctx_block)
-            if past_img_names:
-                content = f"[Attached photo(s): {', '.join(past_img_names)}]\n{content}"
-        messages.append({"role": m["role"], "content": content})
+    is_xl = ":24b" in active_model.lower() or "devstral" in active_model.lower()
+    is_heavy = is_xl or (":14b" in active_model.lower())
+    hist_msgs = await _build_full_history_messages(history, uploads_db, active_model, is_heavy, active_caps, chat_id=chat_id)
+    messages.extend(hist_msgs)
 
     if force_search_query and web_enabled:
         search_out = await asyncio.to_thread(web_tools.tool_web_search, force_search_query)
@@ -1431,8 +2138,8 @@ async def chat(req: ChatRequest):
             yield ev(type="token", content=reply)
             history.append({"role": "user", "content": user_text, "attachments": attached_pub})
             history.append({"role": "assistant", "content": reply, "image": generated_img_url, "image_prompt": generated_img_prompt})
-            save_history(history)
-            yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="auto:upscale", used_vision=False, tools_used=["upscale"])
+            save_history(history, chat_id)
+            yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="auto:upscale", used_vision=False, tools_used=["upscale"], chat_id=chat_id)
             return
 
         # ControlNet OpenPose request (extracts stick-figure pose ONLY, zero face/identity transfer)
@@ -1474,8 +2181,8 @@ async def chat(req: ChatRequest):
                     yield ev(type="token", content=ref_refusal)
                     history.append({"role": "user", "content": user_text, "attachments": attached_pub})
                     history.append({"role": "assistant", "content": ref_refusal, "image": None, "image_prompt": None})
-                    save_history(history)
-                    yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="auto:image", used_vision=False, tools_used=[])
+                    save_history(history, chat_id)
+                    yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="auto:image", used_vision=False, tools_used=[], chat_id=chat_id)
                     return
 
             if user_text.lower().startswith(("/imagine ", "/draw ", "/img ")):
@@ -1487,7 +2194,7 @@ async def chat(req: ChatRequest):
                 architect = "my-ai:latest" if "my-ai:latest" in installed_models else active_model
                 arch_caps = await get_model_caps(architect)
                 yield ev(type="activity", label=f"🧠 {architect} crafting visual prompt…", pct=8)
-                prompt = await resolve_image_prompt(user_text, history, False, architect, arch_caps)
+                prompt = await resolve_image_prompt(user_text, history, False, architect, arch_caps, chat_id=chat_id)
 
             chosen_eng = "vulkan_sdxl" if active_pose_path else router.pick_image_engine(prompt, image_gen.available_engines())
             eng_label = "RealVisXL V5.0 + OpenPose (Vulkan GPU)" if active_pose_path else image_gen.active_model_label(chosen_eng)
@@ -1523,58 +2230,138 @@ async def chat(req: ChatRequest):
             yield ev(type="token", content=reply)
             history.append({"role": "user", "content": user_text, "attachments": attached_pub})
             history.append({"role": "assistant", "content": reply, "image": generated_img_url, "image_prompt": generated_img_prompt})
-            save_history(history)
+            save_history(history, chat_id)
             route_out = "auto:openpose" if active_pose_path else ("auto:photo-edit" if active_ref_path else "auto:image")
-            yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route=route_out, used_vision=bool(settings.get("image_review", True)), tools_used=["image"])
+            yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route=route_out, used_vision=bool(settings.get("image_review", True)), tools_used=["image"], chat_id=chat_id)
             return
 
         yield ev(type="activity", label=f"🧠 {active_model} ({route_tag}) thinking…", pct=None)
 
         turn_messages = list(messages)
-        is_heavy = ":14b" in active_model.lower()
-        timeout = httpx.Timeout(connect=10, read=360 if is_heavy else 240, write=30, pool=10)
-        think_announced = False
+        is_xl = ":24b" in active_model.lower() or "devstral" in active_model.lower()
+        is_heavy = is_xl or (":14b" in active_model.lower())
+        timeout = httpx.Timeout(connect=10, read=540 if is_xl else (360 if is_heavy else 240), write=30, pool=10)
+        valid_tool_names = {
+            (t.get("function") or {}).get("name")
+            for t in (tools_schema or [])
+            if (t.get("function") or {}).get("name")
+        }
+        nudges_used = 0
+        seen_tool_calls: dict[str, int] = {}
+        seen_read_counts: dict[str, int] = {}
+        consecutive_dup_rounds = 0
 
         try:
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
                 for round_idx in range(MAX_TOOL_ROUNDS + 1):
-                    round_tools = tools_schema if round_idx < MAX_TOOL_ROUNDS else None
-                    num_pred = 300 if mode == "voice" else (2400 if enable_thinking else 1200)
+                    if await request.is_disconnected():
+                        return
+                    allow_tools_now = (round_idx < MAX_TOOL_ROUNDS) and (consecutive_dup_rounds < 2)
+                    round_tools = tools_schema if allow_tools_now else None
+                    if not round_tools and round_idx > 0 and tools_schema:
+                        turn_messages.append({
+                            "role": "user",
+                            "content": (
+                                "[SYSTEM] Step limit reached for this turn. Do NOT output any tool calls, JSON, or <tool_call> tags. "
+                                "Give a clear, concise English summary of what you actually completed and what (if anything) remains."
+                            ),
+                        })
+                    num_pred = 2400 if (round_tools or enable_thinking) else (350 if mode == "voice" else 1400)
+                    # Keep KV cache lean on 24B hybrid GPU+RAM models so maximum layers stay on RX 580 VRAM
+                    ctx_window = 10240 if is_xl else (12288 if is_heavy else 16384)
+                    # Use low temperature during tool/coding rounds so models stay precise and never drift
+                    round_temp = min(temp, 0.3) if (round_tools or route_tag in ("auto:agent", "auto:code", "auto:heavy-code")) else temp
+                    send_msgs = _compact_turn_messages(turn_messages, max_chars=20000 if is_xl else (24000 if is_heavy else 34000))
                     payload = {
                         "model": active_model,
-                        "messages": turn_messages,
+                        "messages": send_msgs,
                         "stream": True,
-                        "keep_alive": "15m" if is_heavy else "60m",
+                        "keep_alive": "10m" if is_xl else ("15m" if is_heavy else "60m"),
                         "options": {
-                            "num_ctx": 8192,
+                            "num_ctx": ctx_window,
                             "num_predict": num_pred,
-                            "temperature": temp,
+                            "temperature": round_temp,
                         },
                     }
                     if active_caps.get("thinking"):
-                        payload["think"] = bool(enable_thinking)
+                        # Keep think=False when tools are active to prevent Qwen3 </think> leaks & tool loops
+                        payload["think"] = bool(enable_thinking) and not bool(round_tools)
                     if round_tools:
                         payload["tools"] = round_tools
 
+                    if round_idx > 0:
+                        yield ev(type="activity", label=f"🧠 Step {round_idx + 1} · {active_model} working…", pct=None)
+
                     round_content = ""
                     round_tool_calls = []
+                    think_announced = False
+                    round_t0 = time.time()
+                    last_chunk_t = round_t0
+                    last_hb_t = 0.0
+                    got_any_chunk = False
+                    chunk_q: asyncio.Queue = asyncio.Queue()
 
-                    async with c.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as r:
-                        if r.status_code != 200:
-                            detail = (await r.aread()).decode(errors="ignore")[:300]
-                            yield ev(type="error", content=f"Ollama error {r.status_code}: {detail}")
-                            return
-                        async for line in r.aiter_lines():
-                            if not line:
-                                continue
+                    async def _ollama_reader():
+                        try:
+                            async with c.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as r:
+                                if r.status_code != 200:
+                                    detail = (await r.aread()).decode(errors="ignore")[:300]
+                                    await chunk_q.put(("error", f"Ollama error {r.status_code}: {detail}"))
+                                    return
+                                async for line in r.aiter_lines():
+                                    if not line:
+                                        continue
+                                    try:
+                                        ch = json.loads(line)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    await chunk_q.put(("chunk", ch))
+                                    if ch.get("done"):
+                                        break
+                            await chunk_q.put(("done", None))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            await chunk_q.put(("error", f"Local model error: {exc}"))
+
+                    reader_task = asyncio.create_task(_ollama_reader())
+                    try:
+                        while True:
+                            if await request.is_disconnected():
+                                return
                             try:
-                                chunk = json.loads(line)
-                            except json.JSONDecodeError:
+                                kind, data = await asyncio.wait_for(chunk_q.get(), timeout=1.0)
+                            except asyncio.TimeoutError:
+                                now = time.time()
+                                if (now - last_chunk_t) >= 2.0 and (now - last_hb_t) >= 2.5:
+                                    last_hb_t = now
+                                    elapsed = int(now - round_t0)
+                                    ps_info = await _get_ollama_ps_info(active_model)
+                                    step_lbl = f"Step {round_idx + 1}"
+                                    if not ps_info:
+                                        hb_msg = f"⏳ {step_lbl} · Loading {active_model} into GPU+RAM… ({elapsed}s)"
+                                    elif not got_any_chunk:
+                                        hb_msg = f"⚡ {step_lbl} · {active_model} ({ps_info}) · reading prompt & planning… ({elapsed}s)"
+                                    else:
+                                        hb_msg = f"⚙️ {step_lbl} · {active_model} ({ps_info}) · building tool call… ({elapsed}s)"
+                                    yield ev(type="activity", label=hb_msg, pct=None)
                                 continue
-                            msg = chunk.get("message") or {}
-                            if msg.get("thinking") and not think_announced:
-                                think_announced = True
-                                yield ev(type="activity", label=f"💭 {active_model} reasoning step-by-step…", pct=None)
+
+                            if kind == "error":
+                                yield ev(type="error", content=data)
+                                return
+                            if kind == "done":
+                                break
+
+                            got_any_chunk = True
+                            last_chunk_t = time.time()
+                            msg = data.get("message") or {}
+                            think_tok = msg.get("thinking") or ""
+                            if think_tok:
+                                if not think_announced:
+                                    think_announced = True
+                                    yield ev(type="activity", label=f"💭 Step {round_idx + 1} · {active_model} reasoning…", pct=None)
+                                yield ev(type="thinking", content=think_tok)
                             tok = msg.get("content") or ""
                             if tok:
                                 if first is None:
@@ -1584,10 +2371,45 @@ async def chat(req: ChatRequest):
                                 yield ev(type="token", content=tok)
                             if msg.get("tool_calls"):
                                 round_tool_calls.extend(msg["tool_calls"])
-                            if chunk.get("done"):
-                                break
+                    finally:
+                        if not reader_task.done():
+                            reader_task.cancel()
+                            try:
+                                await reader_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
 
+                    # Fallback: parse <tool_call>, fenced JSON, or bare JSON tool calls emitted in text
+                    if not round_tool_calls and round_tools and round_content:
+                        cleaned_rc, parsed_calls = _extract_text_tool_calls(round_content, valid_tool_names)
+                        if parsed_calls:
+                            # Remove the raw tool JSON from the visible streamed text
+                            if full.endswith(round_content):
+                                full = full[:-len(round_content)] + cleaned_rc
+                            round_tool_calls = parsed_calls
+                            round_content = cleaned_rc
+                            yield ev(type="replace_text", content=full)
+
+                    # Anti-stall continuation: if the model announced what it plans to do without calling a tool,
+                    # automatically nudge it to execute the next tool and keep working until done.
                     if not round_tool_calls:
+                        if round_tools and nudges_used < MAX_AUTO_NUDGES and _looks_like_stalled_plan(round_content):
+                            nudges_used += 1
+                            if round_content.strip():
+                                turn_messages.append({"role": "assistant", "content": round_content})
+                            turn_messages.append({
+                                "role": "user",
+                                "content": (
+                                    "[SYSTEM AUTO-CONTINUE] You described what you plan to do without calling a tool. "
+                                    "Do NOT stop or narrate future steps—immediately call the next required tool now "
+                                    "and keep working autonomously until the user's request is completely finished and verified."
+                                ),
+                            })
+                            yield ev(type="activity", label=f"🔄 Auto-continuing task (step {round_idx + 2})…", pct=None)
+                            if full and not full.endswith("\n\n"):
+                                full += "\n\n"
+                                yield ev(type="token", content="\n\n")
+                            continue
                         break
 
                     # Execute tool calls and feed results back to the model
@@ -1597,7 +2419,10 @@ async def chat(req: ChatRequest):
                         "tool_calls": round_tool_calls,
                     })
 
+                    round_all_dups = True
                     for tc in round_tool_calls:
+                        if await request.is_disconnected():
+                            return
                         fn = tc.get("function") or {}
                         fn_name = fn.get("name") or ""
                         args = fn.get("arguments") or {}
@@ -1606,6 +2431,40 @@ async def chat(req: ChatRequest):
                                 args = json.loads(args)
                             except Exception:
                                 args = {}
+
+                        # Canonicalize read_file & list_files signatures so changing end_line or path casing
+                        # cannot bypass the loop guard and re-read the same lines over and over.
+                        if fn_name == "read_file":
+                            rp, _ = local_tools._resolve_path(str(args.get("path") or ""))
+                            sl_key = max(1, int(args.get("start_line") or 1))
+                            norm_path = str(rp or args.get("path") or "").lower()
+                            call_sig = f"read_file:{norm_path}:start={sl_key}"
+                            seen_read_counts[norm_path] = seen_read_counts.get(norm_path, 0) + 1
+                            too_many_reads = seen_read_counts[norm_path] > 6
+                        elif fn_name == "list_files":
+                            rp, _ = local_tools._resolve_path(str(args.get("path") or "orion"))
+                            call_sig = f"list_files:{str(rp or args.get('path') or '').lower()}"
+                            too_many_reads = False
+                        else:
+                            call_sig = f"{fn_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                            too_many_reads = False
+
+                        seen_tool_calls[call_sig] = seen_tool_calls.get(call_sig, 0) + 1
+                        if (seen_tool_calls[call_sig] >= 2 and fn_name in ("list_files", "read_file", "search_files", "web_search", "fetch_webpage")) or too_many_reads:
+                            yield ev(type="activity", label=f"🛑 Skipped duplicate {fn_name} call…", pct=None)
+                            result_text = (
+                                f"LOOP GUARD: You already ran {fn_name} on this exact target/start_line earlier in this turn "
+                                "(or already read this file many times). Do NOT re-read the same file again. "
+                                "Use search_files(query, path) to find specific lines, proceed to edit_file/write_file, "
+                                "or finish and reply clearly to the user in English."
+                            )
+                            turn_messages.append({
+                                "role": "tool",
+                                "name": fn_name,
+                                "content": result_text,
+                            })
+                            continue
+                        round_all_dups = False
 
                         if fn_name == "web_search":
                             q = str(args.get("query") or "").strip()
@@ -1716,6 +2575,19 @@ async def chat(req: ChatRequest):
                                 result_text = f"Image successfully rendered and shown to the user for prompt: {prompt}"
                             else:
                                 result_text = f"Image generation refused or failed: {res['error']}"
+                        elif fn_name == "list_conversations":
+                            yield ev(type="activity", label="💬 Checking other conversations…", pct=None)
+                            yield ev(type="tool", name="list_conversations", label="Listed conversations")
+                            tools_used.append("chats")
+                            result_text = tool_list_conversations(chat_id)
+                        elif fn_name == "read_conversation":
+                            cref = str(args.get("chat") or "").strip()
+                            cq = str(args.get("query") or "").strip()
+                            lbl = f'"{cref}"' + (f' ({cq})' if cq else "")
+                            yield ev(type="activity", label=f"💬 Reading conversation {lbl}…", pct=None)
+                            yield ev(type="tool", name="read_conversation", label=f"Read chat: {lbl}")
+                            tools_used.append("chats")
+                            result_text = tool_read_conversation(cref, cq)
                         else:
                             result_text = f"Unknown tool: {fn_name}"
 
@@ -1724,6 +2596,10 @@ async def chat(req: ChatRequest):
                             "name": fn_name,
                             "content": result_text,
                         })
+                    consecutive_dup_rounds = (consecutive_dup_rounds + 1) if round_all_dups else 0
+                    if full and not full.endswith("\n\n"):
+                        full += "\n\n"
+                        yield ev(type="token", content="\n\n")
         except Exception as e:
             yield ev(type="error", content=f"Local model error: {e}")
             return
@@ -1745,7 +2621,8 @@ async def chat(req: ChatRequest):
             else:
                 yield ev(type="error", content=res["error"])
 
-        clean_full = re.sub(r"<<IMG:\s*.+?\s*>>", "", full, flags=re.S).strip()
+        clean_full = re.sub(r"<<IMG:\s*.+?\s*>>", "", full, flags=re.S)
+        clean_full = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_full, flags=re.I).strip()
         history.append({"role": "user", "content": user_text, "attachments": attached_pub})
         history.append({
             "role": "assistant",
@@ -1753,7 +2630,7 @@ async def chat(req: ChatRequest):
             "image": generated_img_url,
             "image_prompt": generated_img_prompt,
         })
-        save_history(history)
+        save_history(history, chat_id)
         yield ev(
             type="done",
             first_token_s=round(first or 0, 2),
@@ -1762,6 +2639,7 @@ async def chat(req: ChatRequest):
             route=route_tag,
             used_vision=need_vision,
             tools_used=sorted(set(tools_used)),
+            chat_id=chat_id,
         )
 
     return StreamingResponse(stream(), media_type="text/event-stream")
@@ -1794,12 +2672,71 @@ async def tts(text: str, gender: Optional[str] = None):
         raise HTTPException(502, f"Voice service unavailable (needs internet): {e}")
 
 
+class ChatCreateReq(BaseModel):
+    title: str = "New Chat"
+
+
+class ChatRenameReq(BaseModel):
+    title: str
+
+
+class ClearChatReq(BaseModel):
+    chat_id: Optional[str] = None
+
+
+@app.get("/api/chats")
+async def api_list_chats():
+    return list_chats()
+
+
+@app.post("/api/chats")
+async def api_create_chat(req: Optional[ChatCreateReq] = None):
+    title = req.title if req else "New Chat"
+    meta = create_chat(title)
+    return {"chat": meta, "active_id": meta["id"], "chats": list_chats()["chats"]}
+
+
+@app.post("/api/chats/{chat_id}/select")
+async def api_select_chat(chat_id: str):
+    meta = set_active_chat_id(chat_id)
+    if not meta:
+        raise HTTPException(404, "Conversation not found.")
+    return {"active_id": chat_id, "chat": meta, "messages": load_history(chat_id)}
+
+
+@app.patch("/api/chats/{chat_id}")
+async def api_rename_chat(chat_id: str, req: ChatRenameReq):
+    meta = rename_chat(chat_id, req.title)
+    if not meta:
+        raise HTTPException(404, "Conversation not found or invalid title.")
+    return {"chat": meta, "chats": list_chats()["chats"]}
+
+
+@app.delete("/api/chats/{chat_id}")
+async def api_delete_chat(chat_id: str):
+    res = delete_chat(chat_id)
+    data = list_chats()
+    return {**res, "chats": data["chats"], "messages": load_history(res["active_id"])}
+
+
 @app.get("/api/history")
-async def get_history():
-    return {"messages": load_history()[-50:]}
+async def get_history(chat_id: Optional[str] = None):
+    cid = chat_id or get_active_chat_id()
+    return {"chat_id": cid, "messages": load_history(cid)}
 
 
 @app.post("/api/clear")
-async def clear_history():
-    save_history([])
-    return {"status": "cleared"}
+async def clear_history(req: Optional[ClearChatReq] = None, chat_id: Optional[str] = None):
+    """Clear ONLY the currently selected conversation (its messages, rolling summary,
+    and uploads/images exclusive to that chat), leaving all other conversations intact."""
+    cid = (req.chat_id if req and req.chat_id else None) or chat_id or get_active_chat_id()
+    old_msgs = load_history(cid)
+    uploads_removed, images_removed = _cleanup_chat_exclusive_assets(cid, old_msgs)
+    save_history([], cid)
+    save_summary(0, "", cid)
+    return {
+        "status": "cleared",
+        "chat_id": cid,
+        "uploads_removed": uploads_removed,
+        "images_removed": images_removed,
+    }

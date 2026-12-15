@@ -14,3 +14,5 @@ ComfyUI/
 # Personal user data, history, uploads, generated images & backups
 data/
 desktop/
+dist/
+installer/stage/

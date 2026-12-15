@@ -9,8 +9,11 @@ Permissions:
 """
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
 
 BASE_DIR = Path(__file__).parent.resolve()
 HOME = Path.home().resolve()
@@ -22,7 +25,7 @@ SKIP_SEARCH_DIRS = {
     "$Recycle.Bin", "System Volume Information", "Windows", "Program Files", "Program Files (x86)", "ProgramData",
 }
 
-MAX_READ_CHARS = 8000
+MAX_READ_CHARS = 12000
 MAX_LIST_ENTRIES = 120
 MAX_SEARCH_MATCHES = 40
 MAX_WRITE_CHARS = 200_000
@@ -141,13 +144,30 @@ def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
     lines = text.splitlines()
     total_lines = len(lines)
     s = max(1, int(start_line or 1))
-    e = max(s, int(end_line or (s + 199)))
-    chunk = lines[s - 1 : e]
-    numbered = [f"{i}: {line}" for i, line in enumerate(chunk, start=s)]
+    e = min(total_lines, max(s, int(end_line or (s + 249))))
+    if s > total_lines:
+        return f"File: {target} only has {total_lines} lines (requested start_line={s}). You have reached the end of the file."
+
+    numbered = []
+    used = 0
+    actual_end = s - 1
+    truncated = False
+    for i in range(s, e + 1):
+        entry = f"{i}: {lines[i - 1]}"
+        if numbered and (used + len(entry) + 1 > MAX_READ_CHARS):
+            truncated = True
+            break
+        numbered.append(entry)
+        used += len(entry) + 1
+        actual_end = i
+
     body = "\n".join(numbered)
-    if len(body) > MAX_READ_CHARS:
-        body = body[:MAX_READ_CHARS] + "\n... [truncated; pass start_line/end_line to read more]"
-    return f"File: {target} (lines {s}-{min(e, total_lines)} of {total_lines})\n\n{body}"
+    if truncated or actual_end < total_lines:
+        next_line = actual_end + 1
+        footer = f"\n... [showing lines {s}-{actual_end} of {total_lines}; pass start_line={next_line} to read further, or use search_files to jump to a keyword]"
+    else:
+        footer = "\n[END OF FILE]"
+    return f"File: {target} (lines {s}-{actual_end} of {total_lines})\n\n{body}{footer}"
 
 
 def tool_search_files(query: str, path: str = "") -> str:
@@ -272,7 +292,7 @@ def tool_write_file(path: str, content: str) -> str:
 
 
 def tool_run_command(command: str, cwd: str = "") -> str:
-    """Execute a Windows PowerShell command (called only after user approves)."""
+    """Execute a shell command (PowerShell on Windows, bash/sh on macOS & Linux; only after user approves)."""
     cmd_str = (command or "").strip()
     if not cmd_str:
         return "Command cannot be empty."
@@ -280,9 +300,15 @@ def tool_run_command(command: str, cwd: str = "") -> str:
     if err or not work_dir or not work_dir.exists() or not work_dir.is_dir():
         work_dir = BASE_DIR
 
+    if IS_WINDOWS:
+        argv = ["powershell.exe", "-NoProfile", "-Command", cmd_str]
+    else:
+        shell = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+        argv = [shell, "-lc", cmd_str]
+
     try:
         proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", cmd_str],
+            argv,
             cwd=str(work_dir),
             capture_output=True,
             text=True,
@@ -390,13 +416,14 @@ def build_local_tool_schemas() -> list[dict]:
             "function": {
                 "name": "run_command",
                 "description": (
-                    "Run a Windows PowerShell command or execute a script/program on the computer. "
+                    "Run a shell command or execute a script/program on the computer "
+                    "(PowerShell on Windows, bash/sh on macOS & Linux). "
                     "The user will ALWAYS be shown the exact command and prompted to Allow or Deny before it runs."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "Exact PowerShell command line to execute."},
+                        "command": {"type": "string", "description": "Exact command line to execute."},
                         "cwd": {"type": "string", "description": "Optional working directory (alias or full path; defaults to ORION folder)."},
                     },
                     "required": ["command"],
