@@ -28,8 +28,8 @@ IS_WINDOWS = sys.platform == "win32"
 HOST = "127.0.0.1"
 PORT = 5050
 APP_URL = f"http://{HOST}:{PORT}"
-APP_TITLE = "ORION AI"
-ICON_ICO = BASE_DIR / "orion_lyra.ico"
+APP_TITLE = "YGGDRASIL AI"
+ICON_ICO = BASE_DIR / "yggdrasil.ico" if (BASE_DIR / "yggdrasil.ico").exists() else (BASE_DIR / "orion_lyra.ico")
 
 # Redirect stdout/stderr cleanly when launched windowless via pythonw.exe
 LOG_DIR = BASE_DIR / "data"
@@ -47,7 +47,7 @@ def _set_windows_app_id() -> None:
     if not IS_WINDOWS:
         return
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ORIONAI.Desktop.App")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YGGDRASIL.Desktop.App")
     except Exception:
         pass
 
@@ -77,9 +77,9 @@ def _style_windows_window(title: str) -> None:
             except Exception:
                 pass
 
-        # 2. Match Windows 11 caption bar color to ORION header (#03070d -> COLORREF 0x000D0703)
+        # 2. Match Windows 11 caption bar color to YGGDRASIL obsidian header (#060408 -> COLORREF 0x00080406)
         try:
-            caption_color = ctypes.c_int(0x000D0703)
+            caption_color = ctypes.c_int(0x00080406)
             dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
         except Exception:
             pass
@@ -243,7 +243,7 @@ def launch_desktop_app() -> None:
         height=880,
         min_size=(960, 640),
         resizable=True,
-        background_color="#03070d",
+        background_color="#060408",
         text_select=True,
     )
     bridge.attach(window)

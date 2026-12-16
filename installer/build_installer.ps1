@@ -9,7 +9,8 @@ $DistDir = Join-Path $Root "dist"
 $OutExe = Join-Path $DistDir "install.exe"
 $ZipPath = Join-Path $StageDir "orion_app.zip"
 $CsPath = Join-Path $PSScriptRoot "InstallerForm.cs"
-$IcoPath = Join-Path $Root "orion_lyra.ico"
+$IcoPath = Join-Path $Root "yggdrasil.ico"
+if (-not (Test-Path $IcoPath)) { $IcoPath = Join-Path $Root "orion_lyra.ico" }
 
 $Csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $Csc)) {
@@ -27,12 +28,14 @@ New-Item -ItemType Directory -Path (Join-Path $PayloadDir "static") -Force | Out
 $RootFiles = @(
     "main.py",
     "desktop_app.py",
+    "raven_widget.py",
     "router.py",
     "image_gen.py",
     "pose_extract.py",
     "local_tools.py",
     "web_tools.py",
     "download_models.py",
+    "yggdrasil.ico",
     "orion_lyra.ico",
     "requirements.txt",
     "run.bat",

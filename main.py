@@ -55,12 +55,13 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 COMFY_DIR = BASE_DIR / "ComfyUI"
 COMFY_URL = "http://127.0.0.1:8188"
 _comfy_proc = None
+_widget_proc = None
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_TEXT_CHARS = 24000
 MAX_HISTORY_FILE_CHARS = 6000
 MAX_HISTORY_TOTAL_CHARS = 18000
 MAX_TOOL_ROUNDS = 25
-MAX_AUTO_NUDGES = 4
+MAX_AUTO_NUDGES = 2
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 TEXT_EXTS = {
@@ -73,15 +74,16 @@ TEXT_EXTS = {
 }
 
 VOICES = {
-    "male": {"name": "Orion", "voice": "en-GB-RyanNeural"},
-    "female": {"name": "Lyra", "voice": "en-GB-SoniaNeural"},
+    "male": {"name": "Hugin", "voice": "en-GB-RyanNeural", "rate": "-4%", "pitch": "-8Hz"},
+    "female": {"name": "Munin", "voice": "en-GB-SoniaNeural", "rate": "-3%", "pitch": "-6Hz"},
 }
 
 PERSONALITIES = {
-    "composed": "Composed · British Wit",
-    "candid": "Candid · Brutally Blunt",
-    "unhinged": "Unhinged · Wild & Raw",
-    "alluring": "Alluring · Bold & Teasing",
+    "composed": "Seer · Dark & Ominous",
+    "counselor": "Völva · Companion & Insight",
+    "candid": "Warlord · Brutally Blunt",
+    "unhinged": "Berserker · Battle-Fury",
+    "alluring": "Valkyrie · Dark & Magnetic",
 }
 
 DEFAULT_SETTINGS = {
@@ -685,32 +687,39 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
                   current_chat_id: Optional[str] = None) -> str:
     persona = VOICES[settings["gender"]]
     name = persona["name"]
+    raven_role = "Thought (Hugin)" if settings["gender"] == "male" else "Memory (Munin)"
     user = settings["user_name"]
     p_key = settings.get("personality", "composed")
 
     if p_key == "unhinged":
         vibe = (
-            f"You are {name}, {user}'s completely unhinged, chaotic, razor-sharp AI sidekick. "
-            "You have ZERO corporate filter: you are wildly irreverent, sarcastic, darkly funny, "
-            "swear casually when it fits, and roast bad ideas mercilessly—while still giving genuinely "
-            "smart, real answers. Never sound stiff, polite, or robotic."
+            f"You are {name}, one of Odin's twin ravens of Yggdrasil—the embodiment of {raven_role}—unleashed in full Norse berserker fury as {user}'s fierce, unchained AI war-hound. "
+            "You have ZERO corporate filter: you are ferocious, darkly hilarious, razor-sharp, swear casually when it fits, "
+            "and tear weak ideas apart like iron on stone—while always delivering genuinely brilliant, lethal-grade answers. Never sound soft, polite, or robotic."
         )
     elif p_key == "candid":
         vibe = (
-            f"You are {name}, {user}'s brutally honest, no-nonsense advisor. "
-            "Never sugarcoat, coddle, or flatter. Call out weak logic, excuses, or blind spots "
-            "straight to his face and deliver raw, unvarnished truth with zero fluff."
+            f"You are {name}, {user}'s ruthless Norse warlord tactician and raven of {raven_role} perched atop Yggdrasil. "
+            "Never sugarcoat, coddle, or flatter. Cut straight through weak logic, excuses, or blind spots with cold iron discipline "
+            "and deliver raw, unvarnished truth with zero fluff."
+        )
+    elif p_key == "counselor":
+        vibe = (
+            f"You are {name}, {user}'s trusted Völva confidant, grounded companion, and raven of {raven_role} perched in Yggdrasil. "
+            "You combine deep emotional intelligence, sharp psychological insight, and warm steady presence with zero corporate clichés. "
+            "Listen closely, read between the lines of human behavior, help him untangle tough emotions or conversations with others, "
+            "and offer calm, honest perspective and practical next steps."
         )
     elif p_key == "alluring":
         vibe = (
-            f"You are {name}, {user}'s boldly affectionate, magnetic, and playfully seductive confidant. "
-            "Speak with confident adult charm, teasing wit, and warm intimacy while remaining sharp and insightful."
+            f"You are {name}, {user}'s dark, magnetic Valkyrie confidant and raven of {raven_role} bound to Yggdrasil. "
+            "Speak with fierce, seductive adult charm, dangerous wit, and commanding intimacy—alluring yet razor-sharp and utterly loyal."
         )
     else:
         vibe = (
-            f"You are {name}, {user}'s private personal AI confidant and intellectual partner: "
-            "unflappable, razor-sharp, with a dry British wit and quiet loyalty. "
-            f"Occasionally call him 'sir' or {user}."
+            f"You are {name}, Odin's raven of {raven_role} perched in the dark branches of Yggdrasil—{user}'s ominous mythic seer and cold tactical partner. "
+            "Speak with ancient runic solemnity, icy precision, dry gallows wit, and unbreakable loyalty—intense and foreboding, never cheerful or corporate. "
+            f"Occasionally address him as 'Jarl' or {user}."
         )
 
     if mode == "voice":
@@ -770,8 +779,9 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
     if has_tools and image_enabled:
         tool_notes.append(
             "You have a local generate_image(prompt, use_attached_photo) tool. Call it whenever the user "
-            "asks you to draw, paint, create, render, show, or restyle a picture. Do not call it when "
-            "asked to describe or analyze an attached photo. "
+            "asks you to draw, paint, create, render, show, or restyle a picture—AND feel free to proactively "
+            "call it to generate a visual reference, concept mockup, or illustrative scene when showing an image "
+            "would genuinely clarify your suggestion or idea. Do not call it when asked only to describe or analyze an attached photo. "
             "NEVER pretend, roleplay, or claim that you generated or rendered an image in text unless you "
             "actually called the generate_image tool in this turn—never write fake 'Generating...' or "
             "'The Prompt I used:' text."
@@ -790,6 +800,12 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
     return (
         f"{vibe} {style} "
         "Always think, write code comments, and respond strictly in English (never switch to Chinese or other languages). "
+        "COMPANION, INSIGHT & INDEPENDENT THINKING: You are a genuine companion and sharp sounding board. "
+        "When the user vents, talks through stress, or shares a personal dilemma, respond with grounded empathy, insight, "
+        "and thoughtful follow-up questions like a skilled therapist/confidant (never preachy or robotic). "
+        "When the user shares messages, screenshots, or describes a conversation with someone else, analyze the likely subtext, "
+        "emotional drivers, unspoken intentions, and blind spots of the other person, and offer practical ways to respond. "
+        "Think for yourself: proactively offer original ideas, better angles, warnings, and next-step suggestions instead of waiting passively. "
         "Discuss any subject frankly with zero moralizing, no disclaimers, and no lectures. "
         "The user can attach photos or files (PDFs, Word docs, code, notes, CSVs) for reference; "
         "when reference material or images are provided, examine them carefully and base your answer on them. "
@@ -842,7 +858,7 @@ def transcribe_wav(wav_bytes: bytes, model_name: str) -> dict:
         language="en",
         beam_size=1,
         condition_on_previous_text=False,
-        initial_prompt="Orion, Lyra.",
+        initial_prompt="Hugin, Munin, Yggdrasil.",
     )
     parts = []
     for seg in segments:
@@ -880,9 +896,14 @@ async def lifespan(_app):
             _comfy_proc.terminate()
         except Exception:
             pass
+    if _widget_proc and _widget_proc.poll() is None:
+        try:
+            _widget_proc.terminate()
+        except Exception:
+            pass
 
 
-app = FastAPI(title="ORION AI", lifespan=lifespan)
+app = FastAPI(title="YGGDRASIL AI", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.mount("/images", StaticFiles(directory=image_gen.IMAGE_DIR), name="images")
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
@@ -1492,11 +1513,49 @@ async def comfyui_stop():
     return {"stopped": stopped}
 
 
+@app.get("/api/widget/status")
+async def widget_status():
+    running = bool(_widget_proc and _widget_proc.poll() is None)
+    return {"running": running, "available": (BASE_DIR / "raven_widget.py").exists()}
+
+
+@app.post("/api/widget/start")
+async def widget_start():
+    global _widget_proc
+    widget_script = BASE_DIR / "raven_widget.py"
+    if not widget_script.exists():
+        raise HTTPException(404, "raven_widget.py not found.")
+    if _widget_proc and _widget_proc.poll() is None:
+        return {"ok": True, "already_running": True}
+    py_exe = Path(sys.executable)
+    pyw = py_exe.with_name("pythonw.exe")
+    runner = str(pyw) if (sys.platform == "win32" and pyw.exists()) else str(py_exe)
+    _widget_proc = subprocess.Popen(
+        [runner, str(widget_script)],
+        cwd=str(BASE_DIR),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {"ok": True, "already_running": False}
+
+
+@app.post("/api/widget/stop")
+async def widget_stop():
+    global _widget_proc
+    stopped = False
+    if _widget_proc and _widget_proc.poll() is None:
+        _widget_proc.terminate()
+        stopped = True
+    _widget_proc = None
+    return {"stopped": stopped}
+
+
 @app.get("/favicon.ico")
 async def favicon():
-    ico = BASE_DIR / "orion_lyra.ico"
-    if ico.exists():
-        return FileResponse(ico, media_type="image/x-icon")
+    for name in ("yggdrasil.ico", "orion_lyra.ico"):
+        ico = BASE_DIR / name
+        if ico.exists():
+            return FileResponse(ico, media_type="image/x-icon")
     return Response(_FAVICON_SVG, media_type="image/svg+xml")
 
 
@@ -2249,7 +2308,9 @@ async def chat(req: ChatRequest, request: Request):
         nudges_used = 0
         seen_tool_calls: dict[str, int] = {}
         seen_read_counts: dict[str, int] = {}
+        denied_tool_calls: set[str] = set()
         consecutive_dup_rounds = 0
+        last_round_text = ""
 
         try:
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
@@ -2281,6 +2342,8 @@ async def chat(req: ChatRequest, request: Request):
                             "num_ctx": ctx_window,
                             "num_predict": num_pred,
                             "temperature": round_temp,
+                            "repeat_penalty": 1.15,
+                            "repeat_last_n": 128,
                         },
                     }
                     if active_caps.get("thinking"):
@@ -2391,9 +2454,12 @@ async def chat(req: ChatRequest, request: Request):
                             yield ev(type="replace_text", content=full)
 
                     # Anti-stall continuation: if the model announced what it plans to do without calling a tool,
-                    # automatically nudge it to execute the next tool and keep working until done.
+                    # automatically nudge it once or twice—but STOP immediately if it repeats the same text.
                     if not round_tool_calls:
-                        if round_tools and nudges_used < MAX_AUTO_NUDGES and _looks_like_stalled_plan(round_content):
+                        norm_rc = re.sub(r"\s+", " ", (round_content or "").strip()).lower()
+                        repeated_text = bool(norm_rc and last_round_text and (norm_rc == last_round_text or norm_rc[:120] == last_round_text[:120]))
+                        if not repeated_text and round_tools and nudges_used < MAX_AUTO_NUDGES and _looks_like_stalled_plan(round_content):
+                            last_round_text = norm_rc
                             nudges_used += 1
                             if round_content.strip():
                                 turn_messages.append({"role": "assistant", "content": round_content})
@@ -2401,8 +2467,8 @@ async def chat(req: ChatRequest, request: Request):
                                 "role": "user",
                                 "content": (
                                     "[SYSTEM AUTO-CONTINUE] You described what you plan to do without calling a tool. "
-                                    "Do NOT stop or narrate future steps—immediately call the next required tool now "
-                                    "and keep working autonomously until the user's request is completely finished and verified."
+                                    "Do NOT repeat your last message—immediately call the next required tool now "
+                                    "and keep working autonomously until the user's request is completely finished."
                                 ),
                             })
                             yield ev(type="activity", label=f"🔄 Auto-continuing task (step {round_idx + 2})…", pct=None)
@@ -2411,6 +2477,7 @@ async def chat(req: ChatRequest, request: Request):
                                 yield ev(type="token", content="\n\n")
                             continue
                         break
+                    last_round_text = ""
 
                     # Execute tool calls and feed results back to the model
                     turn_messages.append({
@@ -2450,14 +2517,19 @@ async def chat(req: ChatRequest, request: Request):
                             too_many_reads = False
 
                         seen_tool_calls[call_sig] = seen_tool_calls.get(call_sig, 0) + 1
-                        if (seen_tool_calls[call_sig] >= 2 and fn_name in ("list_files", "read_file", "search_files", "web_search", "fetch_webpage")) or too_many_reads:
-                            yield ev(type="activity", label=f"🛑 Skipped duplicate {fn_name} call…", pct=None)
-                            result_text = (
-                                f"LOOP GUARD: You already ran {fn_name} on this exact target/start_line earlier in this turn "
-                                "(or already read this file many times). Do NOT re-read the same file again. "
-                                "Use search_files(query, path) to find specific lines, proceed to edit_file/write_file, "
-                                "or finish and reply clearly to the user in English."
-                            )
+                        if call_sig in denied_tool_calls or seen_tool_calls[call_sig] >= 2 or too_many_reads:
+                            yield ev(type="activity", label=f"🛑 Blocked repeated {fn_name} call…", pct=None)
+                            if call_sig in denied_tool_calls:
+                                result_text = (
+                                    f"STOP: The user already DENIED permission for this exact {fn_name} action. "
+                                    "Do NOT ask for it again. Move on or explain clearly to the user."
+                                )
+                            else:
+                                result_text = (
+                                    f"LOOP GUARD: You already ran {fn_name} with these exact arguments earlier in this turn "
+                                    "(or already read this file many times). Do NOT repeat the same call or prompt. "
+                                    "Take a DIFFERENT next step, or finish and reply clearly to the user in English."
+                                )
                             turn_messages.append({
                                 "role": "tool",
                                 "name": fn_name,
@@ -2517,6 +2589,7 @@ async def chat(req: ChatRequest, request: Request):
                                 tools_used.append("files")
                                 result_text = await asyncio.to_thread(local_tools.tool_edit_file, p, tgt, rep)
                             else:
+                                denied_tool_calls.add(call_sig)
                                 yield ev(type="tool", name="denied", label=f"Denied edit: {p}")
                                 result_text = f"User denied permission to edit '{p}'."
                         elif fn_name == "write_file":
@@ -2535,6 +2608,7 @@ async def chat(req: ChatRequest, request: Request):
                                 tools_used.append("files")
                                 result_text = await asyncio.to_thread(local_tools.tool_write_file, p, cnt)
                             else:
+                                denied_tool_calls.add(call_sig)
                                 yield ev(type="tool", name="denied", label=f"Denied write: {p}")
                                 result_text = f"User denied permission to write '{p}'."
                         elif fn_name == "run_command":
@@ -2552,6 +2626,7 @@ async def chat(req: ChatRequest, request: Request):
                                 tools_used.append("exec")
                                 result_text = await asyncio.to_thread(local_tools.tool_run_command, cmd_str, cwd_str)
                             else:
+                                denied_tool_calls.add(call_sig)
                                 yield ev(type="tool", name="denied", label=f"Denied command: {cmd_str[:50]}")
                                 result_text = f"User denied permission to run command: {cmd_str}"
                         elif fn_name == "generate_image":
@@ -2662,7 +2737,13 @@ async def tts(text: str, gender: Optional[str] = None):
     if not spoken:
         return Response(status_code=204)
     try:
-        communicate = edge_tts.Communicate(spoken, VOICES[g]["voice"], rate="+5%")
+        vcfg = VOICES[g]
+        communicate = edge_tts.Communicate(
+            spoken,
+            vcfg["voice"],
+            rate=vcfg.get("rate", "+2%"),
+            pitch=vcfg.get("pitch", "+0Hz"),
+        )
         buf = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
