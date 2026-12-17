@@ -313,6 +313,7 @@ def tool_run_command(command: str, cwd: str = "") -> str:
             capture_output=True,
             text=True,
             timeout=CMD_TIMEOUT_S,
+            creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
         )
         out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
         if len(out) > MAX_CMD_OUTPUT:

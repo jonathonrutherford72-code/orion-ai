@@ -36,7 +36,7 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/main.py" ] && [ -f "$SCRIPT_DIR/des
   if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
     echo "Copying ORION AI files to $INSTALL_DIR..."
     mkdir -p "$INSTALL_DIR/static"
-    for f in main.py desktop_app.py raven_widget.py router.py image_gen.py pose_extract.py local_tools.py web_tools.py download_models.py yggdrasil.ico orion_lyra.ico requirements.txt README.md; do
+    for f in main.py desktop_app.py raven_widget.py ecc_skills.py proactive_chronicle.py router.py image_gen.py pose_extract.py local_tools.py web_tools.py download_models.py yggdrasil.ico orion_lyra.ico requirements.txt README.md; do
       [ -f "$SCRIPT_DIR/$f" ] && cp -f "$SCRIPT_DIR/$f" "$INSTALL_DIR/$f"
     done
     cp -f "$SCRIPT_DIR/static/index.html" "$INSTALL_DIR/static/index.html"

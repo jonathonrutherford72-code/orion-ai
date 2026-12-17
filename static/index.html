@@ -595,7 +595,6 @@
       </div>
       <div class="cm-row">
         <button class="btn" id="widgetBtn" title="Summon or dismiss the floating Crow/Raven screen companion widget">🦅 RAVEN WIDGET</button>
-        <button class="btn" id="comfyBtn" title="Launch &amp; open ComfyUI node workflow studio (shares YGGDRASIL's models)">🧩 COMFYUI</button>
       </div>
     </div>
 
@@ -909,44 +908,60 @@ $("widgetBtn").onclick = async () => {
     addMsg("err", "Raven widget error: " + err.message);
   }
 };
-$("comfyBtn").onclick = async () => {
-  const btn = $("comfyBtn");
-  btn.disabled = true;
-  showActivity("🧩 Starting ComfyUI on http://127.0.0.1:8188…", null);
-  try {
-    const r = await fetch("/api/comfyui/start", { method: "POST" });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
-    btn.classList.add("on");
-    btn.textContent = "🧩 COMFYUI ●";
-    addMsg("sys", `ComfyUI ready at ${j.url} (sharing YGGDRASIL's models).`);
-    window.open(j.url, "_blank", "noopener");
-  } catch (err) {
-    addMsg("err", "ComfyUI launch error: " + err.message);
-  } finally {
-    hideActivity();
-    btn.disabled = false;
-  }
-};
 $("speakBtn").onclick = () => updateSettings({ speak_replies: !settings.speak_replies });
+
+function abortActiveStream() {
+  if (typeof activeChatAbort !== "undefined" && activeChatAbort) {
+    try { activeChatAbort.abort(); } catch {}
+    activeChatAbort = null;
+  }
+  stopSpeaking();
+  busy = false;
+  replyStreaming = false;
+  hideActivity();
+  if ($("stopBtn")) $("stopBtn").hidden = true;
+}
+
 $("clearBtn").onclick = async () => {
+  const btn = $("clearBtn");
   const cur = chatsList.find(c => c.id === activeChatId);
   const label = cur ? `"${cur.title}"` : "this conversation";
-  if (!confirm(`Clear ONLY ${label}? Your other conversations will remain untouched.`)) return;
-  const r = await fetch("/api/clear", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: activeChatId }),
-  });
-  const j = await r.json().catch(() => ({}));
-  pendingAttachments = [];
-  renderAttachTray();
-  logEl.innerHTML = "";
-  const extra = [];
-  if (j.uploads_removed) extra.push(`${j.uploads_removed} upload${j.uploads_removed > 1 ? "s" : ""}`);
-  if (j.images_removed) extra.push(`${j.images_removed} image${j.images_removed > 1 ? "s" : ""}`);
-  addMsg("sys", `Cleared ${label}` + (extra.length ? ` (${extra.join(", ")} removed).` : "."));
-  await loadChats();
+  if (btn.dataset.confirming !== "1") {
+    btn.dataset.confirming = "1";
+    const orig = btn.textContent;
+    btn.textContent = "CONFIRM CLEAR?";
+    btn.style.background = "rgba(255,92,108,.22)";
+    clearTimeout(btn._confirmTimer);
+    btn._confirmTimer = setTimeout(() => {
+      delete btn.dataset.confirming;
+      btn.textContent = orig;
+      btn.style.background = "";
+    }, 3500);
+    return;
+  }
+  clearTimeout(btn._confirmTimer);
+  delete btn.dataset.confirming;
+  btn.textContent = "CLEAR CHAT";
+  btn.style.background = "";
+  abortActiveStream();
+  try {
+    const r = await fetch("/api/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: activeChatId }),
+    });
+    const j = await r.json().catch(() => ({}));
+    pendingAttachments = [];
+    renderAttachTray();
+    logEl.innerHTML = "";
+    const extra = [];
+    if (j.uploads_removed) extra.push(`${j.uploads_removed} upload${j.uploads_removed > 1 ? "s" : ""}`);
+    if (j.images_removed) extra.push(`${j.images_removed} image${j.images_removed > 1 ? "s" : ""}`);
+    addMsg("sys", `Cleared ${label}` + (extra.length ? ` (${extra.join(", ")} removed).` : "."));
+    await loadChats();
+  } catch (err) {
+    addMsg("err", "Clear chat error: " + err.message);
+  }
 };
 
 // ------------------------------------------------------------------ collapsible right sidebar & multi-chat switcher
@@ -997,33 +1012,86 @@ function renderChatList() {
     renBtn.className = "chat-act-btn";
     renBtn.title = "Rename conversation";
     renBtn.textContent = "✎";
-    renBtn.onclick = async (e) => {
+    renBtn.onclick = (e) => {
       e.stopPropagation();
-      const next = prompt("Rename conversation:", c.title || "");
-      if (!next || !next.trim()) return;
-      await fetch(`/api/chats/${encodeURIComponent(c.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: next.trim() }),
-      });
-      await loadChats();
+      if (info.querySelector("input")) return;
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = c.title || "";
+      inp.style.cssText = "width:100%;background:rgba(10,7,12,.92);color:var(--txt);border:1px solid var(--acc);border-radius:6px;padding:2px 6px;font-size:12px;font-family:inherit;outline:none;";
+      t.replaceWith(inp);
+      inp.focus();
+      inp.select();
+      let done = false;
+      const finish = async (save) => {
+        if (done) return;
+        done = true;
+        const next = inp.value.trim();
+        if (save && next && next !== (c.title || "")) {
+          try {
+            await fetch(`/api/chats/${encodeURIComponent(c.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: next }),
+            });
+          } catch (err) {
+            addMsg("err", "Rename error: " + err.message);
+          }
+        }
+        await loadChats();
+      };
+      inp.onclick = (ev) => ev.stopPropagation();
+      inp.onkeydown = (ev) => {
+        ev.stopPropagation();
+        if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
+        else if (ev.key === "Escape") { ev.preventDefault(); finish(false); }
+      };
+      inp.onblur = () => finish(true);
     };
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "chat-act-btn del";
-    delBtn.title = "Delete conversation";
+    delBtn.title = "Delete conversation (click twice to confirm)";
     delBtn.textContent = "×";
     delBtn.onclick = async (e) => {
       e.stopPropagation();
-      if (busy) return;
-      if (!confirm(`Delete conversation "${c.title || "New Chat"}"?`)) return;
-      const r = await fetch(`/api/chats/${encodeURIComponent(c.id)}`, { method: "DELETE" });
-      const j = await r.json();
-      activeChatId = j.active_id;
-      chatsList = j.chats || [];
-      renderChatList();
-      updateActiveChatBadge();
-      renderMessagesList(j.messages || []);
+      if (delBtn.dataset.confirming !== "1") {
+        delBtn.dataset.confirming = "1";
+        delBtn.textContent = "Sure?";
+        delBtn.style.width = "auto";
+        delBtn.style.padding = "0 6px";
+        delBtn.style.color = "var(--err)";
+        delBtn.style.borderColor = "rgba(255,92,108,.6)";
+        delBtn.style.background = "rgba(255,92,108,.18)";
+        clearTimeout(delBtn._confirmTimer);
+        delBtn._confirmTimer = setTimeout(() => {
+          delete delBtn.dataset.confirming;
+          delBtn.textContent = "×";
+          delBtn.style.width = "";
+          delBtn.style.padding = "";
+          delBtn.style.color = "";
+          delBtn.style.borderColor = "";
+          delBtn.style.background = "";
+        }, 3500);
+        return;
+      }
+      clearTimeout(delBtn._confirmTimer);
+      delete delBtn.dataset.confirming;
+      abortActiveStream();
+      try {
+        const r = await fetch(`/api/chats/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        activeChatId = j.active_id;
+        chatsList = j.chats || [];
+        pendingAttachments = [];
+        renderAttachTray();
+        renderChatList();
+        updateActiveChatBadge();
+        renderMessagesList(j.messages || []);
+      } catch (err) {
+        addMsg("err", "Delete conversation error: " + err.message);
+      }
     };
     acts.appendChild(renBtn);
     acts.appendChild(delBtn);
@@ -1052,36 +1120,43 @@ async function loadChats() {
 }
 
 async function selectChat(chatId) {
-  if (busy || !chatId || chatId === activeChatId) return;
-  stopSpeaking();
-  const r = await fetch(`/api/chats/${encodeURIComponent(chatId)}/select`, { method: "POST" });
-  if (!r.ok) return;
-  const j = await r.json();
-  activeChatId = j.active_id;
-  pendingAttachments = [];
-  renderAttachTray();
-  renderChatList();
-  renderMessagesList(j.messages || []);
+  if (!chatId || chatId === activeChatId) return;
+  abortActiveStream();
+  try {
+    const r = await fetch(`/api/chats/${encodeURIComponent(chatId)}/select`, { method: "POST" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    activeChatId = j.active_id;
+    pendingAttachments = [];
+    renderAttachTray();
+    renderChatList();
+    renderMessagesList(j.messages || []);
+  } catch (err) {
+    addMsg("err", "Switch conversation error: " + err.message);
+  }
 }
 
 $("newChatBtn").onclick = async () => {
-  if (busy) return;
-  stopSpeaking();
-  const r = await fetch("/api/chats", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: "New Chat" }),
-  });
-  if (!r.ok) return;
-  const j = await r.json();
-  activeChatId = j.active_id;
-  chatsList = j.chats || [];
-  pendingAttachments = [];
-  renderAttachTray();
-  renderChatList();
-  logEl.innerHTML = "";
-  addMsg("sys", "Started a new conversation. YGGDRASIL can still reference your other chats on request.");
-  $("textInput").focus();
+  abortActiveStream();
+  try {
+    const r = await fetch("/api/chats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "New Chat" }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    activeChatId = j.active_id;
+    chatsList = j.chats || [];
+    pendingAttachments = [];
+    renderAttachTray();
+    renderChatList();
+    logEl.innerHTML = "";
+    addMsg("sys", "Started a new conversation. YGGDRASIL can still reference your other chats on request.");
+    $("textInput").focus();
+  } catch (err) {
+    addMsg("err", "New conversation error: " + err.message);
+  }
 };
 
 // ------------------------------------------------------------------ personal memory modal
@@ -1127,7 +1202,21 @@ async function addMemoryFact() {
 $("memAddBtn").onclick = addMemoryFact;
 $("memInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addMemoryFact(); } });
 $("memClearBtn").onclick = async () => {
-  if (!confirm("Clear all saved personal facts?")) return;
+  const btn = $("memClearBtn");
+  if (btn.dataset.confirming !== "1") {
+    btn.dataset.confirming = "1";
+    const orig = btn.textContent;
+    btn.textContent = "CONFIRM CLEAR?";
+    clearTimeout(btn._confirmTimer);
+    btn._confirmTimer = setTimeout(() => {
+      delete btn.dataset.confirming;
+      btn.textContent = orig;
+    }, 3500);
+    return;
+  }
+  clearTimeout(btn._confirmTimer);
+  delete btn.dataset.confirming;
+  btn.textContent = "CLEAR ALL";
   await fetch("/api/memory/clear", { method: "POST" });
   refreshMemory();
 };
@@ -1493,6 +1582,12 @@ async function sendMessage(text, mode) {
                           : ev.name === "write_file" ? "Writing file..."
                           : ev.name === "list_conversations" ? "Listing chats..."
                           : ev.name === "read_conversation" ? "Reading other chat..."
+                          : ev.name === "list_skills" ? "Checking playbooks..."
+                          : ev.name === "load_skill" ? "Loading ECC playbook..."
+                          : ev.name === "save_instinct" ? "Saving instinct..."
+                          : ev.name === "search_chronicle" ? "Recalling chronicle..."
+                          : ev.name === "set_proactive_mode" ? "Updating proactive mode..."
+                          : ev.name === "launch_comfyui" ? "Controlling ComfyUI..."
                           : ev.name === "run_command" ? "Running command..." : "Searching web...";
           const toolIcon = ev.name === "fetch_webpage" ? "🌐 "
                          : ev.name === "vision_review" ? "👁️ "
@@ -1503,6 +1598,12 @@ async function sendMessage(text, mode) {
                          : ev.name === "write_file" ? "💾 "
                          : ev.name === "list_conversations" ? "💬 "
                          : ev.name === "read_conversation" ? "💬 "
+                         : ev.name === "list_skills" ? "📚 "
+                         : ev.name === "load_skill" ? "📚 "
+                         : ev.name === "save_instinct" ? "💡 "
+                         : ev.name === "search_chronicle" ? "📜 "
+                         : ev.name === "set_proactive_mode" ? "⚡ "
+                         : ev.name === "launch_comfyui" ? "🧩 "
                          : ev.name === "run_command" ? "⚡ "
                          : ev.name === "denied" ? "🚫 " : "🔍 ";
           setState("thinking", toolState);
@@ -1534,6 +1635,7 @@ async function sendMessage(text, mode) {
           }
           if (settings.speak_replies && full.trim()) enqueueSpeech(full.trim());
           loadChats().catch(() => {});
+          if (ev.tools_used && ev.tools_used.includes("proactive")) loadSettings().catch(() => {});
         } else if (ev.type === "error") {
           addMsg("err", ev.content);
           setState("error", "Error");
@@ -1824,6 +1926,78 @@ orb.onclick = () => {
   if (state === "speaking") { stopSpeaking(); onSpeechFinished(); return; }
   toggleHandsFree();
 };
+
+// ------------------------------------------------------------------ silent proactive companion pulse
+let lastUserActivityMs = Date.now();
+function bumpUserActivity() { lastUserActivityMs = Date.now(); }
+["keydown", "mousedown", "input"].forEach(evName => window.addEventListener(evName, bumpUserActivity, { passive: true }));
+
+async function runProactivePulse() {
+  if (busy || uploadingCount > 0 || !settings || settings.proactive_enabled === false) return;
+  if ($("textInput").value.trim().length > 0) return;
+  const intervalMs = Math.max(2, Number(settings.proactive_interval_min || 10)) * 60 * 1000;
+  if (Date.now() - lastUserActivityMs < intervalMs) return;
+
+  lastUserActivityMs = Date.now();
+  busy = true;
+  replyStreaming = true;
+  const aiDiv = addMsg("ai", "");
+  const body = aiDiv.querySelector(".body");
+  const pills = aiDiv.querySelector(".tool-pills");
+  let full = "";
+
+  try {
+    const r = await fetch("/api/proactive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: activeChatId }),
+    });
+    if (r.status === 204 || !r.ok || !r.body) {
+      aiDiv.remove();
+      busy = false;
+      replyStreaming = false;
+      return;
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        if (!line.startsWith("data:")) continue;
+        const ev = JSON.parse(line.slice(5));
+        if (ev.type === "token") {
+          full += ev.content;
+          body.innerHTML = renderText(full);
+          logEl.scrollTop = logEl.scrollHeight;
+        } else if (ev.type === "activity") {
+          showActivity(ev.label, ev.pct);
+        } else if (ev.type === "status") {
+          const pill = document.createElement("span");
+          pill.className = "tool-pill";
+          pill.textContent = "✨ " + ev.content;
+          pills.appendChild(pill);
+        } else if (ev.type === "image") {
+          attachImageCard(aiDiv, ev.url, ev.prompt, ev.meta);
+        } else if (ev.type === "done") {
+          aiDiv.querySelector(".meta").textContent = `proactive · ${ev.model || ""} · ${ev.total_s}s`;
+          if (settings.speak_replies && full.trim()) enqueueSpeech(full.trim());
+          loadChats().catch(() => {});
+        }
+      }
+    }
+  } catch {}
+  hideActivity();
+  replyStreaming = false;
+  if (!full.trim() && !aiDiv.querySelector(".img-wrap")) aiDiv.remove();
+  if (!playing && audioQueue.length === 0) onSpeechFinished();
+}
+setInterval(runProactivePulse, 30000);
 
 // ------------------------------------------------------------------ boot
 (async function boot() {

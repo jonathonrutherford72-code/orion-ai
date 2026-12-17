@@ -15,7 +15,10 @@ import gc
 import os
 import re
 import subprocess
+import sys
 import tempfile
+
+_SUBPROC_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 import threading
 import time
 import uuid
@@ -150,16 +153,35 @@ _NON_PHOTO_STYLE = re.compile(
 
 _PHOTO_NEG = (
     "cartoon, anime, illustration, painting, drawing, 3d render, cgi, plastic skin, "
-    "airbrushed, oversaturated, blurry, low quality, deformed, mutated, bad anatomy, "
-    "extra limbs, extra fingers, fused fingers, watermark, text, logo"
+    "airbrushed, oversaturated, blurry, low quality, deformed, mutated, bad anatomy, disfigured, "
+    "poorly drawn face, poorly drawn hands, extra fingers, fused fingers, too many fingers, "
+    "missing fingers, malformed hands, mutated hands, polydactyly, asymmetric eyes, cross-eyed, "
+    "lazy eye, distorted pupils, deformed iris, uncanny valley, extra limbs, watermark, text, logo"
 )
-_ART_NEG = "blurry, low quality, deformed, mutated, bad anatomy, watermark, text, logo"
+_ART_NEG = (
+    "blurry, low quality, deformed, mutated, bad anatomy, poorly drawn hands, extra fingers, "
+    "fused fingers, malformed hands, asymmetric eyes, cross-eyed, watermark, text, logo"
+)
+_PORTRAIT_RE = re.compile(
+    r"\b(portrait|full[\s-]*body|standing|woman|man|girl|guy|person|maiden|warrior|knight|valkyrie|"
+    r"headshot|close[\s-]*up|upper[\s-]*body|waist[\s-]*deep|sitting|kneeling|model|figure|character)\b",
+    re.I,
+)
+_LANDSCAPE_RE = re.compile(
+    r"\b(landscape|panoram\w*|wide[\s-]*angle|wide[\s-]*shot|horizon|mountain\s+range|cityscape|skyline|scenery)\b",
+    re.I,
+)
+
+
+_YOGA_POSE_FP = re.compile(r"\b(happy\s+baby(?:\s+pose)?|child'?s\s+pose)\b", re.I)
 
 
 def check_prompt(prompt: str):
     """Return a refusal reason, or None if allowed."""
-    ages = [int(a) for a in _AGE.findall(prompt)]
-    minor = bool(_MINOR.search(prompt)) or any(a < 18 for a in ages)
+    # Strip literal yoga pose names ("happy baby pose", "child's pose") so they don't false-positive on "baby"/"child"
+    scrubbed = _YOGA_POSE_FP.sub("yoga pose", prompt)
+    ages = [int(a) for a in _AGE.findall(scrubbed)]
+    minor = bool(_MINOR.search(scrubbed)) or any(a < 18 for a in ages)
     if minor and _SEXUAL.search(prompt):
         return "I won't generate nude or sexual images involving minors."
     return None
@@ -178,17 +200,28 @@ def _enhance_prompt(prompt: str, use_ref: bool) -> tuple[str, str]:
         return prompt, _ART_NEG
     is_mature = bool(not use_ref and (_SEXUAL.search(prompt) or _EXOTIC_ART.search(prompt)))
     prefix = "" if re.match(r"^\s*(raw\s+photo|candid\s+photo|photograph)\b", prompt, re.I) else "RAW photo, "
+    is_human = bool(_PORTRAIT_RE.search(prompt))
+    anatomy_boost = ", symmetrical detailed natural eyes, anatomically correct hands with five fingers" if is_human else ""
     if is_mature:
         full = (
             f"{prefix}adult, mature, {prompt}, candid photograph, natural lighting, "
-            "85mm lens, sharp focus, realistic skin texture, natural anatomy, high detail"
+            f"85mm lens, sharp focus, realistic skin texture, natural anatomy{anatomy_boost}, high detail"
         )
     else:
         full = (
             f"{prefix}{prompt}, candid photograph, natural lighting, "
-            "85mm lens, sharp focus, realistic texture, high detail"
+            f"85mm lens, sharp focus, realistic texture{anatomy_boost}, high detail"
         )
     return full, _PHOTO_NEG
+
+
+def _choose_sdxl_size(prompt: str, default_size: int = 960) -> tuple[int, int]:
+    """Pick SDXL-native aspect ratio so faces and hands get maximum pixel resolution."""
+    if _LANDSCAPE_RE.search(prompt) and not _PORTRAIT_RE.search(prompt):
+        return 1152, 832
+    if _PORTRAIT_RE.search(prompt):
+        return 832, 1152
+    return default_size, default_size
 
 
 def _prepare_ref_image(ref_image_path: str, max_side: int = 896, align: int = 64) -> Image.Image:
@@ -207,14 +240,14 @@ _STEP_RE = re.compile(r"\|\s*(\d+)\s*/\s*(\d+)")
 def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
                           ref_image_path: str = None, strength: float = 0.6,
                           pose_image_path: str = None, control_strength: float = 0.85,
-                          size: int = 896, steps: int = 6,
+                          size: int = 960, steps: int = 8,
                           progress_cb=None) -> dict:
     t0 = time.time()
     out_name = f"img_{uuid.uuid4().hex[:10]}.png"
     out_path = IMAGE_DIR / out_name
     tmp_ref = None
     tmp_pose = None
-    actual_steps = max(4, min(steps, 10))
+    actual_steps = max(6, min(steps, 12))
     use_pose = bool(pose_image_path and has_openpose())
 
     def report(label: str, pct: int | None):
@@ -225,7 +258,7 @@ def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
                 pass
 
     try:
-        width, height = size, size
+        width, height = _choose_sdxl_size(full_prompt, default_size=size)
         if use_pose:
             import pose_extract
             report("Extracting OpenPose stick-figure skeleton…", 6)
@@ -252,8 +285,9 @@ def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
             "-p", full_prompt,
             "-n", neg_prompt,
             "--steps", str(actual_steps),
-            "--cfg-scale", "1.8",
+            "--cfg-scale", "2.0",
             "--sampling-method", "dpm++2s_a",
+            "--scheduler", "karras",
             "--backend", backend_spec,
             "--offload-to-cpu",
             "--vae-tiling",
@@ -284,6 +318,7 @@ def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            creationflags=_SUBPROC_FLAGS,
         )
         tail_chunks = []
         buf = b""
@@ -401,6 +436,7 @@ def upscale_image(image_path: str, scale: int = 2, progress_cb=None) -> dict:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
+                creationflags=_SUBPROC_FLAGS,
             )
             tail = []
             buf = b""
@@ -460,7 +496,7 @@ def upscale_image(image_path: str, scale: int = 2, progress_cb=None) -> dict:
                     pass
 
 
-def generate(prompt: str, steps: int = 6, size: int = 896, seed=None,
+def generate(prompt: str, steps: int = 8, size: int = 960, seed=None,
              ref_image_path: str = None, strength: float = 0.6,
              pose_image_path: str = None, control_strength: float = 0.85,
              engine: str = "auto", progress_cb=None) -> dict:

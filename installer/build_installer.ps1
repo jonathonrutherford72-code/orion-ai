@@ -29,6 +29,8 @@ $RootFiles = @(
     "main.py",
     "desktop_app.py",
     "raven_widget.py",
+    "ecc_skills.py",
+    "proactive_chronicle.py",
     "router.py",
     "image_gen.py",
     "pose_extract.py",
@@ -49,6 +51,9 @@ foreach ($f in $RootFiles) {
     }
 }
 Copy-Item (Join-Path $Root "static\index.html") (Join-Path $PayloadDir "static\index.html") -Force
+if (Test-Path (Join-Path $Root "skills")) {
+    Copy-Item (Join-Path $Root "skills") (Join-Path $PayloadDir "skills") -Recurse -Force
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

@@ -29,8 +29,10 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
+import ecc_skills
 import image_gen
 import local_tools
+import proactive_chronicle
 import router
 import web_tools
 
@@ -97,7 +99,9 @@ DEFAULT_SETTINGS = {
     "ui_mode": "voice",
     "web_search": True,
     "local_files": True,
-   "image_review": False,
+    "image_review": False,
+    "proactive_enabled": True,
+    "proactive_interval_min": 10,
 }
 
 HISTORY_TURNS = 20
@@ -757,6 +761,20 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
             "read_conversation(chat, query). Use them automatically whenever the user asks about or references "
             f"another chat or topic from a different conversation.{other_hint}"
         )
+        tool_notes.append(
+            "You also have on-demand ECC playbooks (list_skills, load_skill) for planning, code review, debugging, "
+            "security, TDD, research, and conversation analysis—load a playbook only when tackling a complex task—"
+            "plus save_instinct(lesson, category) to permanently remember useful user preferences or recurring fixes."
+        )
+        tool_notes.append(
+            "You also have Munin's Permanent Auto-Chronicle (search_chronicle(query)) to recall anything from your "
+            "entire history with the user regardless of how old it is, AND set_proactive_mode(enabled, interval_minutes) "
+            "to turn unprompted check-ins/spontaneous images ON or OFF whenever the user asks you to quiet down or adjust frequency."
+        )
+        tool_notes.append(
+            "You also have a launch_comfyui(action) tool ('start', 'stop', or 'status') to launch or control the local "
+            "ComfyUI node workflow studio on http://127.0.0.1:8188 whenever the user wants ComfyUI."
+        )
     if has_tools and web_enabled and web_tools.web_available():
         tool_notes.append(
             "You have live web tools: web_search(query) and fetch_webpage(url). "
@@ -795,6 +813,8 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
     mem_block = ""
     if facts:
         mem_block = "\nPersonal facts to remember about " + user + ":\n" + "\n".join(f"- {f}" for f in facts)
+    instincts_block = ecc_skills.format_instincts_for_prompt()
+    chronicle_block = proactive_chronicle.format_chronicle_for_prompt()
 
     today = datetime.datetime.now().strftime("%A, %B %d, %Y, %I:%M %p")
     return (
@@ -811,7 +831,7 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
         "when reference material or images are provided, examine them carefully and base your answer on them. "
         + (" ".join(tool_notes) + " " if tool_notes else "")
         + "If you are unsure of a fact and cannot verify it, say so plainly instead of inventing it. "
-        f"The current local date and time is {today}.{mem_block}"
+        f"The current local date and time is {today}.{mem_block}{instincts_block}{chronicle_block}"
     )
 
 
@@ -1041,20 +1061,24 @@ async def set_llm_loaded(model: str, loaded: bool):
 
 
 _EXPLICIT_IMG_RE = re.compile(
-    r"^\s*(?:/(?:imagine|img|draw|nsfw)\b|"
-    r"(?:please\s+|can you\s+|could you\s+|now\s+)?"
+    r"^\s*(?:/(?:imagine|image|img|draw|generate|nsfw)\b|"
+    r"generated\s+image\s+prompt\s*:|"
+    r"(?:yes[,!\s]+|ok[,!\s]+|okay[,!\s]+|sure[,!\s]+|please\s+|can you\s+|could you\s+|now\s+){0,2}"
     r"(?:generate|render|draw|paint|sketch|create|make|remake|redo|regenerate|recreate)\s+"
+    r"(?:(?:this|it|that)\b|"
     r"(?:me\s+)?(?:an?\s+|the\s+|another\s+|new\s+)?(?:\w+\s+){0,3}"
-    r"(?:image|picture|photo|photograph|portrait|painting|drawing|render|illustration|version))",
+    r"(?:image|picture|photo|photograph|portrait|painting|drawing|render|illustration|version)))",
     re.I,
 )
 _NEEDS_CONTEXT_RE = re.compile(
     r"\b(remake|redo|regenerate|recreate|the\s+(?:photo|image|picture|pic)|of\s+the\s+(?:photo|image|picture)|"
-    r"same|previous|version|it|her|him|them|closer|zoom|angle|again|another)\b",
+    r"same|previous|version|this|that|it|her|him|them|closer|zoom|angle|again|another)\b",
     re.I,
 )
 _HALLUCINATED_RENDER_RE = re.compile(
-    r"(?:the\s+prompt(?:\s+i\s+used)?\s*:|prompt\s*:\s*`|generating\s+(?:the\s+)?(?:\"[^\"]+\"\s+)?\.\.\.|"
+    r"(?:\[\s*(?:generated\s+image\s+prompt\s*:[^\]]*|generating\s+image[^\]]*)\s*\]|"
+    r"(?:i(?:'m| am|'ll| will)\s+(?:now\s+)?)?(?:call|calling|fire|firing)\s+`?generate_image\s*\(\)`?|"
+    r"the\s+prompt(?:\s+i\s+used)?\s*:|prompt\s*:\s*`|generating\s+(?:the\s+)?(?:\"[^\"]+\"\s+)?\.\.\.|"
     r"visualizing\s+the\s+render|processing\.\.\.\s*rendering)",
     re.I,
 )
@@ -1121,12 +1145,15 @@ async def resolve_image_prompt(user_text: str, history: list, has_ref_photo: boo
 
 def _extract_hallucinated_prompt(reply_text: str) -> Optional[str]:
     for pat in (
-        r"(?:the\s+prompt(?:\s+i\s+used)?|prompt)\s*:\s*\*?\s*`([^`]{12,400})`",
-        r"`([^`]{20,400})`",
+        r"\[\s*generated\s+image\s+prompt\s*:\s*([^\]]{12,800})\]",
+        r"(?:the\s+prompt(?:\s+i\s+used)?|prompt)\s*:\s*\*?\s*`([^`]{12,500})`",
+        r"`([^`]{20,500})`",
     ):
-        m = re.search(pat, reply_text, flags=re.I)
+        m = re.search(pat, reply_text, flags=re.I | re.S)
         if m:
-            return m.group(1).strip()
+            p = re.sub(r"\s+--ar\s+\S+", "", m.group(1)).strip()
+            if p:
+                return p
     return None
 
 
@@ -1491,6 +1518,7 @@ async def comfyui_start():
             cwd=str(COMFY_DIR),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
 
     for _ in range(70):
@@ -1647,6 +1675,8 @@ class SettingsUpdate(BaseModel):
     web_search: Optional[bool] = None
     local_files: Optional[bool] = None
     image_review: Optional[bool] = None
+    proactive_enabled: Optional[bool] = None
+    proactive_interval_min: Optional[int] = None
 
 
 @app.get("/api/settings")
@@ -1706,6 +1736,32 @@ async def delete_memory(idx: int):
 async def clear_memory():
     save_memory([])
     return {"facts": []}
+
+
+class InstinctAdd(BaseModel):
+    lesson: str
+    category: str = "general"
+
+
+@app.get("/api/instincts")
+async def api_get_instincts():
+    return {"instincts": ecc_skills.load_instincts()}
+
+
+@app.post("/api/instincts")
+async def api_add_instinct(req: InstinctAdd):
+    added, items = ecc_skills.save_instinct(req.lesson, req.category)
+    return {"added": added, "instincts": items}
+
+
+@app.delete("/api/instincts/{idx}")
+async def api_delete_instinct(idx: int):
+    return {"instincts": ecc_skills.delete_instinct(idx)}
+
+
+@app.get("/api/skills")
+async def api_list_skills():
+    return {"skills": ecc_skills.list_available_skills(), "commands": sorted(ecc_skills.SLASH_SKILL_MAP.keys())}
 
 
 @app.post("/api/transcribe")
@@ -2044,8 +2100,11 @@ async def chat(req: ChatRequest, request: Request):
                         recent_ref_name = rec["filename"]
                     break
 
-    # Explicit slash commands (/imagine ..., /search ...)
+    # Explicit slash commands (/imagine ..., /search ..., ECC /plan /review /debug /tdd /learn /skills)
     force_search_query = None
+    ecc_cmd = ecc_skills.resolve_slash_command(user_text)
+    if ecc_cmd.get("cleaned_text"):
+        user_text = ecc_cmd["cleaned_text"]
     if user_text.lower().startswith("/search "):
         force_search_query = user_text[8:].strip()
         user_text = force_search_query or user_text
@@ -2098,6 +2157,23 @@ async def chat(req: ChatRequest, request: Request):
         if local_files_enabled:
             tools_schema.extend(local_tools.build_local_tool_schemas())
         tools_schema.extend(build_chat_tool_schemas())
+        tools_schema.extend(ecc_skills.build_ecc_tool_schemas())
+        tools_schema.extend(proactive_chronicle.build_proactive_tool_schemas())
+        if (COMFY_DIR / "main.py").exists():
+            tools_schema.append({
+                "type": "function",
+                "function": {
+                    "name": "launch_comfyui",
+                    "description": "Start, stop, or check status of the local ComfyUI studio on http://127.0.0.1:8188.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["start", "stop", "status"], "description": "Action to perform (default 'start')."}
+                        },
+                        "required": [],
+                    },
+                },
+            })
     if not tools_schema:
         tools_schema = None
 
@@ -2113,6 +2189,9 @@ async def chat(req: ChatRequest, request: Request):
     is_heavy = is_xl or (":14b" in active_model.lower())
     hist_msgs = await _build_full_history_messages(history, uploads_db, active_model, is_heavy, active_caps, chat_id=chat_id)
     messages.extend(hist_msgs)
+
+    if ecc_cmd.get("skill_context"):
+        messages.append({"role": "system", "content": ecc_cmd["skill_context"]})
 
     if force_search_query and web_enabled:
         search_out = await asyncio.to_thread(web_tools.tool_web_search, force_search_query)
@@ -2145,6 +2224,16 @@ async def chat(req: ChatRequest, request: Request):
         generated_img_url = None
         generated_img_prompt = None
         tools_used = []
+
+        if ecc_cmd.get("immediate_reply"):
+            imm = ecc_cmd["immediate_reply"]
+            yield ev(type="token", content=imm)
+            yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="ecc:command", used_vision=False, tools_used=["ecc"], chat_id=chat_id)
+            return
+
+        if ecc_cmd.get("skill_name"):
+            yield ev(type="tool", name="load_skill", label=f"Loaded ECC playbook: {ecc_cmd['skill_name']}")
+            tools_used.append("ecc")
 
         if force_search_query and web_enabled:
             yield ev(type="tool", name="web_search", label=f'Searching web: "{force_search_query}"')
@@ -2244,7 +2333,7 @@ async def chat(req: ChatRequest, request: Request):
                     yield ev(type="done", first_token_s=0, total_s=round(time.time() - t0, 2), model=active_model, route="auto:image", used_vision=False, tools_used=[], chat_id=chat_id)
                     return
 
-            if user_text.lower().startswith(("/imagine ", "/draw ", "/img ")):
+            if user_text.lower().startswith(("/imagine ", "/image ", "/draw ", "/img ", "/generate ")):
                 prompt = user_text.split(" ", 1)[1].strip()
             elif active_ref_path:
                 yield ev(type="activity", label=f"👁️ Analyzing '{active_ref_name}' to plan Photoshop edit…", pct=10)
@@ -2311,6 +2400,8 @@ async def chat(req: ChatRequest, request: Request):
         denied_tool_calls: set[str] = set()
         consecutive_dup_rounds = 0
         last_round_text = ""
+        turn_had_errors = False
+        turn_error_notes: list[str] = []
 
         try:
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
@@ -2518,6 +2609,8 @@ async def chat(req: ChatRequest, request: Request):
 
                         seen_tool_calls[call_sig] = seen_tool_calls.get(call_sig, 0) + 1
                         if call_sig in denied_tool_calls or seen_tool_calls[call_sig] >= 2 or too_many_reads:
+                            turn_had_errors = True
+                            turn_error_notes.append(f"Repeated/denied tool call blocked: {fn_name}")
                             yield ev(type="activity", label=f"🛑 Blocked repeated {fn_name} call…", pct=None)
                             if call_sig in denied_tool_calls:
                                 result_text = (
@@ -2663,8 +2756,68 @@ async def chat(req: ChatRequest, request: Request):
                             yield ev(type="tool", name="read_conversation", label=f"Read chat: {lbl}")
                             tools_used.append("chats")
                             result_text = tool_read_conversation(cref, cq)
+                        elif fn_name == "list_skills":
+                            yield ev(type="activity", label="📚 Listing ECC playbooks…", pct=None)
+                            yield ev(type="tool", name="list_skills", label="Listed playbooks")
+                            tools_used.append("ecc")
+                            result_text = ecc_skills.tool_list_skills()
+                        elif fn_name == "load_skill":
+                            sname = str(args.get("name") or "").strip()
+                            yield ev(type="activity", label=f"📚 Loading playbook: {sname}…", pct=None)
+                            yield ev(type="tool", name="load_skill", label=f"Loaded playbook: {sname}")
+                            tools_used.append("ecc")
+                            result_text = ecc_skills.tool_load_skill(sname)
+                        elif fn_name == "save_instinct":
+                            les = str(args.get("lesson") or "").strip()
+                            cat = str(args.get("category") or "general").strip()
+                            added, _ = ecc_skills.save_instinct(les, cat)
+                            yield ev(type="tool", name="save_instinct", label=f"Learned instinct ({cat})")
+                            tools_used.append("ecc")
+                            result_text = f"Saved instinct ({cat}): {les}" if added else f"Instinct already saved: {les}"
+                        elif fn_name == "search_chronicle":
+                            cq = str(args.get("query") or "").strip()
+                            yield ev(type="activity", label=f"📜 Searching permanent chronicle…", pct=None)
+                            yield ev(type="tool", name="search_chronicle", label=f"Chronicle: {cq or 'recent'}")
+                            tools_used.append("chronicle")
+                            result_text = proactive_chronicle.search_chronicle(cq)
+                        elif fn_name == "set_proactive_mode":
+                            en = bool(args.get("enabled", True))
+                            iv = args.get("interval_minutes")
+                            s_cur = load_settings()
+                            s_cur["proactive_enabled"] = en
+                            if iv is not None:
+                                try:
+                                    s_cur["proactive_interval_min"] = max(2, min(120, int(iv)))
+                                except Exception:
+                                    pass
+                            save_settings(s_cur)
+                            lbl = f"Proactive check-ins {'ON' if en else 'OFF'}" + (f" ({s_cur['proactive_interval_min']}m)" if en else "")
+                            yield ev(type="tool", name="set_proactive_mode", label=lbl)
+                            tools_used.append("proactive")
+                            result_text = f"Updated proactive check-in setting: enabled={en}, interval_minutes={s_cur.get('proactive_interval_min', 10)}."
+                        elif fn_name == "launch_comfyui":
+                            act = str(args.get("action") or "start").strip().lower()
+                            yield ev(type="activity", label=f"🧩 ComfyUI ({act})…", pct=None)
+                            yield ev(type="tool", name="launch_comfyui", label=f"ComfyUI: {act}")
+                            tools_used.append("comfyui")
+                            try:
+                                if act == "stop":
+                                    r_c = await comfyui_stop()
+                                    result_text = "ComfyUI stopped." if r_c.get("stopped") else "ComfyUI was not running."
+                                elif act == "status":
+                                    r_c = await comfyui_status()
+                                    result_text = f"ComfyUI installed={r_c['installed']}, running={r_c['running']}, url={r_c['url']}"
+                                else:
+                                    r_c = await comfyui_start()
+                                    result_text = f"ComfyUI is running at {r_c['url']} (sharing YGGDRASIL's models)."
+                            except Exception as ce:
+                                result_text = f"ComfyUI error: {ce}"
                         else:
                             result_text = f"Unknown tool: {fn_name}"
+
+                        if any(tok in result_text for tok in ("SyntaxError", "not found", "Exit code: 1", "Failed to", "error:", "Error:")):
+                            turn_had_errors = True
+                            turn_error_notes.append(f"{fn_name}: {result_text[:160]}")
 
                         turn_messages.append({
                             "role": "tool",
@@ -2679,25 +2832,43 @@ async def chat(req: ChatRequest, request: Request):
             yield ev(type="error", content=f"Local model error: {e}")
             return
 
-        # Fallback for <<IMG: ...>> tag OR hallucinated "Generating... Prompt: `...`" replies
+        # Fallback for <<IMG: ...>> tag OR hallucinated "[Generating image...]" / "[Generated image prompt: ...]" replies
         tag_match = re.search(r"<<IMG:\s*(.+?)\s*>>", full, flags=re.S)
         fallback_prompt = tag_match.group(1).strip() if tag_match else None
         if not fallback_prompt and not generated_img_url and image_gen.model_present() and _HALLUCINATED_RENDER_RE.search(full):
             fallback_prompt = _extract_hallucinated_prompt(full)
+            if not fallback_prompt:
+                # Model wrote "[Generating image...]" without an inline prompt — resolve it from conversation
+                architect = "my-ai:latest" if "my-ai:latest" in installed_models else active_model
+                arch_caps = await get_model_caps(architect)
+                yield ev(type="activity", label=f"🧠 {architect} crafting visual prompt…", pct=8)
+                fallback_prompt = await resolve_image_prompt(
+                    f"{user_text}\n{full[-500:]}", history, bool(ref_image_path), architect, arch_caps, chat_id=chat_id
+                )
         if fallback_prompt and not generated_img_url:
+            cleaned_vis = re.sub(r"\[\s*(?:generated\s+image\s+prompt\s*:[^\]]*|generating\s+image[^\]]*)\s*\]", "", full, flags=re.I | re.S).strip()
+            if cleaned_vis != full:
+                full = cleaned_vis
+                yield ev(type="replace_text", content=full)
             yield ev(type="status", content=f"Rendering image: {fallback_prompt}...", say="")
             tools_used.append("image")
-            res = await run_image_job(fallback_prompt, active_model, ref_image_path=ref_image_path)
+            res = {"ok": False, "error": "Unknown error"}
+            async for kind, *payload_args in run_image_job_streamed(fallback_prompt, active_model, ref_image_path=ref_image_path):
+                if kind == "progress":
+                    yield ev(type="activity", label=payload_args[0], pct=payload_args[1])
+                elif kind == "result":
+                    res = payload_args[0]
             if res["ok"]:
                 generated_img_url = res["url"]
                 generated_img_prompt = fallback_prompt
-                meta_str = f"{res.get('engine', '')} · load {res['load_s']}s · render {res['gen_s']}s" + (" · img2img ref" if res.get("used_ref") else "")
+                meta_str = f"{res.get('engine', '')} · render {res['gen_s']}s" + (" · img2img ref" if res.get("used_ref") else "")
                 yield ev(type="image", url=generated_img_url, prompt=fallback_prompt, meta=meta_str)
             else:
                 yield ev(type="error", content=res["error"])
 
         clean_full = re.sub(r"<<IMG:\s*.+?\s*>>", "", full, flags=re.S)
-        clean_full = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_full, flags=re.I).strip()
+        clean_full = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", clean_full, flags=re.I)
+        clean_full = re.sub(r"\[\s*(?:generated\s+image\s+prompt\s*:[^\]]*|generating\s+image[^\]]*)\s*\]", "", clean_full, flags=re.I | re.S).strip()
         history.append({"role": "user", "content": user_text, "attachments": attached_pub})
         history.append({
             "role": "assistant",
@@ -2706,6 +2877,18 @@ async def chat(req: ChatRequest, request: Request):
             "image_prompt": generated_img_prompt,
         })
         save_history(history, chat_id)
+        # Silently build Munin's permanent Auto-Chronicle + run self-reflection in the background (zero latency)
+        chat_meta_title = _load_chat_obj(chat_id).get("title", "")
+        asyncio.create_task(
+            proactive_chronicle.extract_chronicle_background(
+                user_text, clean_full or full, chat_meta_title, active_model, active_caps
+            )
+        )
+        asyncio.create_task(
+            proactive_chronicle.self_reflect_background(
+                user_text, clean_full or full, turn_had_errors, turn_error_notes, active_model, active_caps
+            )
+        )
         yield ev(
             type="done",
             first_token_s=round(first or 0, 2),
@@ -2821,3 +3004,128 @@ async def clear_history(req: Optional[ClearChatReq] = None, chat_id: Optional[st
         "uploads_removed": uploads_removed,
         "images_removed": images_removed,
     }
+
+
+@app.get("/api/chronicle")
+async def api_get_chronicle():
+    return {"entries": proactive_chronicle.load_chronicle()}
+
+
+class ProactiveReq(BaseModel):
+    chat_id: Optional[str] = None
+
+
+@app.post("/api/proactive")
+async def proactive_checkin(req: Optional[ProactiveReq] = None):
+    """Autonomous unprompted check-in: Hugin/Munin decides on its own to ask a thoughtful
+    question, follow up on old/recent Chronicle history, or spontaneously generate a reference image."""
+    settings = load_settings()
+    if not settings.get("proactive_enabled", True):
+        return Response(status_code=204)
+
+    chat_id = (req.chat_id if req and req.chat_id else None) or get_active_chat_id()
+    history = load_history(chat_id)
+    installed = await list_installed_ollama_models()
+    active_model = "my-ai:latest" if "my-ai:latest" in installed else (installed[0] if installed else "my-ai:latest")
+    active_caps = await get_model_caps(active_model)
+    can_img = image_gen.model_present()
+
+    sys_content = system_prompt(
+        settings, "text", False, False, can_img, False, current_chat_id=chat_id
+    )
+    recent_tail = history[-10:]
+    msgs = [{"role": "system", "content": sys_content}]
+    for m in recent_tail:
+        c_txt = (m.get("content") or "").strip()
+        if m.get("image_prompt"):
+            c_txt = f"{c_txt}\n[Image rendered: {m['image_prompt']}]".strip()
+        if c_txt:
+            msgs.append({"role": m["role"], "content": c_txt[:1000]})
+
+    msgs.append({
+        "role": "user",
+        "content": (
+            "[PROACTIVE COMPANION PULSE — The user has been quiet for a bit. Initiate naturally on your own: "
+            "pick ONE of the following based on your mood and your permanent Auto-Chronicle / past chats: "
+            "(A) Ask a thoughtful, engaging question or check in on something from your history together, OR "
+            "(B) Share an original idea/suggestion AND optionally include an image_prompt to spontaneously render "
+            "a creative visual gift/reference for them. "
+            "Output ONLY valid JSON: {\"message\": \"2-4 natural in-character sentences\", \"image_prompt\": \"\" or \"detailed SDXL visual prompt\"}."
+            "Leave image_prompt empty most of the time (~65%) and include a vivid image_prompt roughly ~35% of the time when a visual fits.]"
+        ),
+    })
+
+    async def stream():
+        def ev(**kw):
+            return f"data: {json.dumps(kw)}\n\n"
+
+        t0 = time.time()
+        payload = {
+            "model": active_model,
+            "messages": msgs,
+            "stream": False,
+            "format": "json",
+            "keep_alive": "30m",
+            "options": {"temperature": 0.85, "num_predict": 320, "num_ctx": 8192, "repeat_penalty": 1.15},
+        }
+        if active_caps.get("thinking"):
+            payload["think"] = False
+
+        reply_text = ""
+        img_prompt = ""
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10), trust_env=False) as c:
+                r = await c.post(f"{OLLAMA_URL}/api/chat", json=payload)
+                if r.status_code != 200:
+                    return
+                raw = (r.json().get("message", {}).get("content") or "").strip()
+                data = json.loads(raw)
+                reply_text = str(data.get("message") or "").strip()
+                img_prompt = str(data.get("image_prompt") or "").strip() if can_img else ""
+        except Exception as e:
+            print(f"[proactive] failed: {e}")
+            return
+
+        if not reply_text:
+            return
+
+        yield ev(type="token", content=reply_text)
+        generated_img_url = None
+        generated_img_prompt = None
+        tools_used = ["proactive"]
+
+        if img_prompt and not image_gen.check_prompt(img_prompt):
+            yield ev(type="status", content=f"Spontaneous vision: {img_prompt[:120]}...", say="")
+            tools_used.append("image")
+            res = {"ok": False, "error": "Unknown error"}
+            async for kind, *payload_args in run_image_job_streamed(img_prompt, active_model):
+                if kind == "progress":
+                    yield ev(type="activity", label=payload_args[0], pct=payload_args[1])
+                elif kind == "result":
+                    res = payload_args[0]
+            if res["ok"]:
+                generated_img_url = res["url"]
+                generated_img_prompt = img_prompt
+                meta = f"{res.get('engine', '')} · render {res['gen_s']}s · spontaneous"
+                yield ev(type="image", url=generated_img_url, prompt=img_prompt, meta=meta)
+
+        cur_hist = load_history(chat_id)
+        cur_hist.append({
+            "role": "assistant",
+            "content": reply_text,
+            "image": generated_img_url,
+            "image_prompt": generated_img_prompt,
+        })
+        save_history(cur_hist, chat_id)
+        yield ev(
+            type="done",
+            first_token_s=round(time.time() - t0, 2),
+            total_s=round(time.time() - t0, 2),
+            model=active_model,
+            route="proactive",
+            used_vision=False,
+            tools_used=tools_used,
+            chat_id=chat_id,
+        )
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
