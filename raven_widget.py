@@ -19,9 +19,10 @@ from pathlib import Path
 from tkinter import messagebox
 
 import httpx
-from PIL import Image, ImageGrab
+from PIL import Image, ImageGrab, ImageTk
 
 BASE_DIR = Path(__file__).resolve().parent
+RAVEN_SPRITE_PATH = BASE_DIR / "static" / "raven_sprite.png"
 API_URL = "http://127.0.0.1:5050"
 TRANSPARENT_KEY = "#010101"
 
@@ -73,7 +74,11 @@ class RavenWidget:
             self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
         self.root.wm_attributes("-topmost", self.always_on_top)
 
-        self.w, self.h = 116, 116
+        self.w, self.h = 160, 160
+        self.sprite_size = 148
+        self.sprite_pad = (self.w - self.sprite_size) // 2
+        self.raven_photo: ImageTk.PhotoImage | None = self._load_raven_sprite(self.sprite_size)
+        self._sprite_item: int | None = None
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self.root.geometry(f"{self.w}x{self.h}+{sw - self.w - 36}+{sh - self.h - 92}")
@@ -116,10 +121,75 @@ class RavenWidget:
         self._schedule_blink()
 
     # ------------------------------------------------------------------ drawing
+    def _load_raven_sprite(self, size: int) -> ImageTk.PhotoImage | None:
+        if not RAVEN_SPRITE_PATH.exists():
+            return None
+        try:
+            im = Image.open(RAVEN_SPRITE_PATH).convert("RGBA").resize(
+                (size, size), Image.Resampling.LANCZOS
+            )
+            # Composite onto Tk's transparent color key (#010101) with crisp alpha cutoff
+            # and clamp dark foreground pixels away from (1,1,1) so black feathers never turn pinhole-transparent.
+            key_rgb = (1, 1, 1)
+            out = Image.new("RGB", (size, size), key_rgb)
+            src_px = im.load()
+            dst_px = out.load()
+            for y in range(size):
+                for x in range(size):
+                    r, g, b, a = src_px[x, y]
+                    if a >= 135:
+                        if r <= 2 and g <= 2 and b <= 2:
+                            r, g, b = 3, 3, 4
+                        dst_px[x, y] = (r, g, b)
+            return ImageTk.PhotoImage(out)
+        except Exception:
+            return None
+
     def _draw_raven(self, dy: float = 0.0) -> None:
         c = self.canvas
+        if self.raven_photo is not None:
+            # Realistic sprite mode: keep sprite persistent for silky-smooth zero-flicker animation
+            c.delete("overlay")
+            sx = self.w // 2
+            sy = self.h // 2 + dy
+            if self._sprite_item is None:
+                self._sprite_item = c.create_image(sx, sy, image=self.raven_photo, anchor="center")
+            else:
+                c.coords(self._sprite_item, sx, sy)
+
+            # Exact amber-gold eye center on the 148x148 sprite (measured at 0.3059, 0.1046)
+            ex = self.sprite_pad + self.sprite_size * 0.3059
+            ey = self.sprite_pad + self.sprite_size * 0.1046 + dy
+
+            if self.thinking:
+                # Mystic Norse rune aura + glowing crimson-gold eye while thinking/watching screen
+                c.create_oval(
+                    8, 8 + dy, self.w - 8, self.h - 8 + dy,
+                    outline=CRIMSON, width=2, dash=(6, 4), tags="overlay"
+                )
+                c.create_oval(
+                    ex - 5.2, ey - 5.2, ex + 5.2, ey + 5.2,
+                    fill=CRIMSON, outline=BORDER_GOLD, width=1.2, tags="overlay"
+                )
+                c.create_oval(
+                    ex - 2.2, ey - 2.2, ex + 2.2, ey + 2.2,
+                    fill="#fff1b8", outline="", tags="overlay"
+                )
+            elif self.blink_closed:
+                # Natural dark eyelid blink right over the raven's real eye
+                c.create_oval(
+                    ex - 4.4, ey - 4.0, ex + 4.4, ey + 4.0,
+                    fill="#141418", outline="#23252c", width=1, tags="overlay"
+                )
+                c.create_line(
+                    ex - 3.6, ey + 0.5, ex + 3.6, ey + 0.5,
+                    fill="#3a3d47", width=1.2, tags="overlay"
+                )
+            return
+
+        # Fallback geometric silhouette if raven_sprite.png is missing
         c.delete("all")
-        ox, oy = 0, dy
+        ox, oy = 22, 22 + dy
 
         # Subtle rune-gold aura ring when thinking
         if self.thinking:

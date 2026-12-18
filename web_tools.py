@@ -161,8 +161,38 @@ def build_tool_schemas(web_enabled: bool, image_enabled: bool, has_attached_phot
                             "type": "boolean",
                             "description": ref_desc,
                         },
+                        "strength": {
+                            "type": "number",
+                            "description": (
+                                "Optional img2img denoise strength (0.25 to 0.85, default 0.58) when editing an attached photo: "
+                                "use 0.35-0.45 for subtle lighting/color/detail tweaks, 0.55-0.62 for background/scene changes, "
+                                "and 0.70-0.80 for full style transfers."
+                            ),
+                        },
                     },
                     "required": ["prompt"],
+                },
+            },
+        })
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "upscale_image",
+                "description": (
+                    "Pure super-resolution upscaling (2x or 4x HD) using local Real-ESRGAN on GPU. "
+                    "Call this whenever the user asks to improve, better, or increase the resolution, "
+                    "sharpen, deblur, or make an attached or recent image HD/4K without altering its content."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scale": {
+                            "type": "integer",
+                            "enum": [2, 4],
+                            "description": "Upscale factor: 2 for crisp 2x HD (default), or 4 for 4x ultra-HD.",
+                        },
+                    },
+                    "required": [],
                 },
             },
         })

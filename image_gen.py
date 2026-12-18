@@ -152,15 +152,13 @@ _NON_PHOTO_STYLE = re.compile(
 )
 
 _PHOTO_NEG = (
-    "cartoon, anime, illustration, painting, drawing, 3d render, cgi, plastic skin, "
-    "airbrushed, oversaturated, blurry, low quality, deformed, mutated, bad anatomy, disfigured, "
-    "poorly drawn face, poorly drawn hands, extra fingers, fused fingers, too many fingers, "
-    "missing fingers, malformed hands, mutated hands, polydactyly, asymmetric eyes, cross-eyed, "
-    "lazy eye, distorted pupils, deformed iris, uncanny valley, extra limbs, watermark, text, logo"
+    "bad anatomy, bad hands, extra fingers, fused fingers, deformed eyes, cross-eyed, "
+    "blurry, low quality, cgi, 3d render, illustration, cartoon, anime, plastic skin, "
+    "airbrushed, oversaturated, watermark, text, logo"
 )
 _ART_NEG = (
-    "blurry, low quality, deformed, mutated, bad anatomy, poorly drawn hands, extra fingers, "
-    "fused fingers, malformed hands, asymmetric eyes, cross-eyed, watermark, text, logo"
+    "bad anatomy, bad hands, extra fingers, fused fingers, deformed eyes, blurry, "
+    "low quality, watermark, text, logo"
 )
 _PORTRAIT_RE = re.compile(
     r"\b(portrait|full[\s-]*body|standing|woman|man|girl|guy|person|maiden|warrior|knight|valkyrie|"
@@ -200,18 +198,10 @@ def _enhance_prompt(prompt: str, use_ref: bool) -> tuple[str, str]:
         return prompt, _ART_NEG
     is_mature = bool(not use_ref and (_SEXUAL.search(prompt) or _EXOTIC_ART.search(prompt)))
     prefix = "" if re.match(r"^\s*(raw\s+photo|candid\s+photo|photograph)\b", prompt, re.I) else "RAW photo, "
-    is_human = bool(_PORTRAIT_RE.search(prompt))
-    anatomy_boost = ", symmetrical detailed natural eyes, anatomically correct hands with five fingers" if is_human else ""
     if is_mature:
-        full = (
-            f"{prefix}adult, mature, {prompt}, candid photograph, natural lighting, "
-            f"85mm lens, sharp focus, realistic skin texture, natural anatomy{anatomy_boost}, high detail"
-        )
+        full = f"{prefix}adult, mature, {prompt}, natural skin texture, sharp focus, 85mm lens"
     else:
-        full = (
-            f"{prefix}{prompt}, candid photograph, natural lighting, "
-            f"85mm lens, sharp focus, realistic texture{anatomy_boost}, high detail"
-        )
+        full = f"{prefix}{prompt}, natural skin texture, sharp focus, 85mm lens"
     return full, _PHOTO_NEG
 
 
@@ -240,14 +230,14 @@ _STEP_RE = re.compile(r"\|\s*(\d+)\s*/\s*(\d+)")
 def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
                           ref_image_path: str = None, strength: float = 0.6,
                           pose_image_path: str = None, control_strength: float = 0.85,
-                          size: int = 960, steps: int = 8,
+                          size: int = 960, steps: int = 6,
                           progress_cb=None) -> dict:
     t0 = time.time()
     out_name = f"img_{uuid.uuid4().hex[:10]}.png"
     out_path = IMAGE_DIR / out_name
     tmp_ref = None
     tmp_pose = None
-    actual_steps = max(6, min(steps, 12))
+    actual_steps = max(5, min(steps, 10))
     use_pose = bool(pose_image_path and has_openpose())
 
     def report(label: str, pct: int | None):
@@ -285,12 +275,16 @@ def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
             "-p", full_prompt,
             "-n", neg_prompt,
             "--steps", str(actual_steps),
-            "--cfg-scale", "2.0",
-            "--sampling-method", "dpm++2s_a",
-            "--scheduler", "karras",
+            "--cfg-scale", "1.8",
+            "--sampling-method", "dpm++2m",
+            "--scheduler", "sgm_uniform",
             "--backend", backend_spec,
+            "--max-vram", "-1.5",
+            "--batched-cfg", "off",
             "--offload-to-cpu",
+            "--force-sdxl-vae-conv-scale",
             "--vae-tiling",
+            "--vae-tile-size", "384x384",
             "-s", str(seed),
             "-o", str(out_path),
         ]
@@ -372,7 +366,33 @@ def _generate_vulkan_sdxl(full_prompt: str, neg_prompt: str, seed: int,
         proc.wait(timeout=300)
         if proc.returncode != 0 or not out_path.exists():
             err_tail = "\n".join(tail_chunks[-12:])[-400:]
-            return {"ok": False, "error": f"Vulkan render failed (code {proc.returncode}): {err_tail}"}
+            vram_oom = (
+                proc.returncode in (3221226505, -1073740791)
+                or "OutOfDeviceMemory" in err_tail
+                or "Failed to allocate pinned memory" in err_tail
+            )
+            if vram_oom:
+                # Automatic low-VRAM retry: cap Vulkan at 4 GiB and run VAE on CPU
+                report("VRAM tight — retrying in low-VRAM safe mode…", 12)
+                retry_cmd = list(cmd)
+                for idx, tok in enumerate(retry_cmd):
+                    if tok == "--max-vram" and idx + 1 < len(retry_cmd):
+                        retry_cmd[idx + 1] = "4.0"
+                    elif tok == "--backend" and idx + 1 < len(retry_cmd):
+                        retry_cmd[idx + 1] = retry_cmd[idx + 1].replace("vae=vulkan0", "vae=cpu")
+                rproc = subprocess.run(
+                    retry_cmd,
+                    cwd=str(SD_VULKAN_EXE.parent),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    creationflags=_SUBPROC_FLAGS,
+                    timeout=360,
+                )
+                if rproc.returncode != 0 or not out_path.exists():
+                    r_tail = (rproc.stdout or b"").decode("utf-8", errors="replace")[-400:]
+                    return {"ok": False, "error": f"Vulkan render failed (code {rproc.returncode}): {r_tail}"}
+            else:
+                return {"ok": False, "error": f"Vulkan render failed (code {proc.returncode}): {err_tail}"}
 
         report("Finalizing image…", 98)
         total_s = time.time() - t0
@@ -496,7 +516,7 @@ def upscale_image(image_path: str, scale: int = 2, progress_cb=None) -> dict:
                     pass
 
 
-def generate(prompt: str, steps: int = 8, size: int = 960, seed=None,
+def generate(prompt: str, steps: int = 6, size: int = 960, seed=None,
              ref_image_path: str = None, strength: float = 0.6,
              pose_image_path: str = None, control_strength: float = 0.85,
              engine: str = "auto", progress_cb=None) -> dict:

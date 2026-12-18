@@ -796,10 +796,14 @@ def system_prompt(settings: dict, mode: str, has_tools: bool, web_enabled: bool,
         )
     if has_tools and image_enabled:
         tool_notes.append(
-            "You have a local generate_image(prompt, use_attached_photo) tool. Call it whenever the user "
-            "asks you to draw, paint, create, render, show, or restyle a picture—AND feel free to proactively "
-            "call it to generate a visual reference, concept mockup, or illustrative scene when showing an image "
-            "would genuinely clarify your suggestion or idea. Do not call it when asked only to describe or analyze an attached photo. "
+            "You have a local generate_image(prompt, use_attached_photo, strength) tool for creating images or "
+            "non-sexual photo edits (lighting, background, style, color—use strength 0.35-0.45 for subtle tweaks, "
+            "0.58 for scene/background edits, 0.75 for style transfer), AND a local upscale_image(scale) tool "
+            "(2x or 4x Real-ESRGAN super-resolution) whenever the user asks to improve/better/increase resolution, "
+            "sharpen, deblur, or make an attached or recent image HD/4K without altering its subject. "
+            "Call generate_image when asked to draw, paint, create, render, show, or restyle a picture—AND feel free "
+            "to proactively call it for a visual reference or concept mockup when it genuinely clarifies your idea. "
+            "Do not call it when asked only to describe or analyze an attached photo. "
             "NEVER pretend, roleplay, or claim that you generated or rendered an image in text unless you "
             "actually called the generate_image tool in this turn—never write fake 'Generating...' or "
             "'The Prompt I used:' text."
@@ -1223,7 +1227,10 @@ _POSE_REQ_RE = re.compile(
     re.I,
 )
 _UPSCALE_REQ_RE = re.compile(
-    r"^\s*(?:/upscale\b|(?:please\s+|can you\s+)?(?:upscale|enhance\s+resolution|make\s+(?:it|this|the\s+(?:image|photo|picture))\s+(?:hd|4k|higher\s+res\w*|sharper|bigger)))",
+    r"(?:^\s*/upscale\b|\b(?:upscale|super[\s-]?res\w*|deblur|unblur|"
+    r"(?:enhance|improve|increase|boost|better|higher|raise|fix|upgrade)\s+(?:the\s+|this\s+|its\s+)?(?:res(?:olution)?|clarity|sharpness|image\s+quality|photo\s+quality)|"
+    r"(?:make|turn)\s+(?:it|(?:this|the)\s+(?:image|photo|picture)|this)\s+(?:into\s+)?(?:hd|4k|high(?:er)?\s+res\w*|sharper|clearer|crisper|higher\s+quality)|"
+    r"sharpen\s+(?:it|(?:this|the)\s+(?:image|photo|picture)|this))\b)",
     re.I,
 )
 _PHOTO_EDIT_RE = re.compile(
@@ -1572,8 +1579,31 @@ async def widget_stop():
     global _widget_proc
     stopped = False
     if _widget_proc and _widget_proc.poll() is None:
-        _widget_proc.terminate()
-        stopped = True
+        pid = _widget_proc.pid
+        if sys.platform == "win32":
+            # Kill the entire process tree (venv pythonw.exe launcher + real Tk child process)
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=_SUBPROC_FLAGS,
+                    timeout=5,
+                )
+                stopped = True
+            except Exception:
+                pass
+        if not stopped:
+            try:
+                _widget_proc.terminate()
+                _widget_proc.wait(timeout=3)
+                stopped = True
+            except Exception:
+                try:
+                    _widget_proc.kill()
+                    stopped = True
+                except Exception:
+                    pass
     _widget_proc = None
     return {"stopped": stopped}
 
@@ -2239,10 +2269,10 @@ async def chat(req: ChatRequest, request: Request):
             yield ev(type="tool", name="web_search", label=f'Searching web: "{force_search_query}"')
             tools_used.append("web")
 
-        # Fast-path for chat upscale commands ("upscale the last image", "/upscale")
+        # Fast-path for chat upscale commands ("upscale the last image", "better the resolution", "/upscale")
         if image_gen.has_upscaler() and _UPSCALE_REQ_RE.search(user_text):
-            target_path = Path(ref_image_path) if ref_image_path else None
-            if not target_path:
+            target_path = Path(ref_image_path) if ref_image_path else (Path(recent_ref_path) if recent_ref_path else None)
+            if not target_path or not target_path.exists():
                 last_img_url = next((m.get("image") for m in reversed(history[-8:]) if m.get("image")), None)
                 if last_img_url:
                     target_path = _resolve_local_image_url(last_img_url)
@@ -2726,11 +2756,16 @@ async def chat(req: ChatRequest, request: Request):
                             prompt = str(args.get("prompt") or "").strip() or user_text
                             use_ref = bool(args.get("use_attached_photo")) and bool(ref_image_path)
                             use_path = ref_image_path if use_ref else None
+                            try:
+                                raw_s = float(args.get("strength")) if args.get("strength") is not None else 0.58
+                            except (TypeError, ValueError):
+                                raw_s = 0.58
+                            edit_strength = max(0.25, min(0.85, raw_s))
                             ref_note = f" using '{attached_images[0]['filename']}'" if use_path else ""
                             yield ev(type="status", content=f"Rendering image{ref_note}: {prompt}...", say="Rendering now." if mode == "voice" else "")
                             tools_used.append("image")
                             res = {"ok": False, "error": "Unknown error"}
-                            async for kind, *payload_args in run_image_job_streamed(prompt, active_model, ref_image_path=use_path):
+                            async for kind, *payload_args in run_image_job_streamed(prompt, active_model, ref_image_path=use_path, strength=edit_strength):
                                 if kind == "progress":
                                     yield ev(type="activity", label=payload_args[0], pct=payload_args[1])
                                 elif kind == "result":
@@ -2738,11 +2773,61 @@ async def chat(req: ChatRequest, request: Request):
                             if res["ok"]:
                                 generated_img_url = res["url"]
                                 generated_img_prompt = prompt
-                                meta = f"{res.get('engine', '')} · render {res['gen_s']}s" + (" · photo edit" if res.get("used_ref") else "")
+                                meta = f"{res.get('engine', '')} · render {res['gen_s']}s" + (f" · edit {edit_strength:.2f}" if res.get("used_ref") else "")
                                 yield ev(type="image", url=generated_img_url, prompt=prompt, meta=meta)
                                 result_text = f"Image successfully rendered and shown to the user for prompt: {prompt}"
                             else:
                                 result_text = f"Image generation refused or failed: {res['error']}"
+                        elif fn_name == "upscale_image":
+                            if not image_gen.has_upscaler():
+                                result_text = "Real-ESRGAN upscaler is not installed."
+                            else:
+                                try:
+                                    scale = 4 if int(args.get("scale") or 2) >= 4 else 2
+                                except (TypeError, ValueError):
+                                    scale = 2
+                                target_path = Path(ref_image_path) if ref_image_path else (Path(recent_ref_path) if recent_ref_path else None)
+                                if not target_path or not target_path.exists():
+                                    last_img_url = next((m.get("image") for m in reversed(history[-8:]) if m.get("image")), None)
+                                    if last_img_url:
+                                        target_path = _resolve_local_image_url(last_img_url)
+                                if not target_path or not target_path.exists():
+                                    result_text = "No attached or recent image found to upscale."
+                                else:
+                                    yield ev(type="tool", name="upscale_image", label=f"Upscaling {scale}× HD (Real-ESRGAN)")
+                                    tools_used.append("upscale")
+                                    yield ev(type="activity", label="📦 Freeing GPU VRAM for Real-ESRGAN…", pct=5)
+                                    await unload_all_llms()
+                                    loop_u = asyncio.get_running_loop()
+                                    q_u: asyncio.Queue = asyncio.Queue()
+
+                                    def _u_cb(lbl: str, pct: int | None):
+                                        loop_u.call_soon_threadsafe(q_u.put_nowait, ("progress", f"✨ {lbl}", pct))
+
+                                    def _u_worker():
+                                        try:
+                                            r_u = image_gen.upscale_image(str(target_path), scale=scale, progress_cb=_u_cb)
+                                        except Exception as ex:
+                                            r_u = {"ok": False, "error": f"Upscale failed: {ex}"}
+                                        loop_u.call_soon_threadsafe(q_u.put_nowait, ("result", r_u))
+
+                                    threading.Thread(target=_u_worker, daemon=True).start()
+                                    res_u = {"ok": False, "error": "Unknown error"}
+                                    while True:
+                                        item_u = await q_u.get()
+                                        if item_u[0] == "progress":
+                                            yield ev(type="activity", label=item_u[1], pct=item_u[2])
+                                        else:
+                                            res_u = item_u[1]
+                                            break
+                                    if res_u["ok"]:
+                                        generated_img_url = res_u["url"]
+                                        generated_img_prompt = f"Upscaled {scale}x HD"
+                                        meta = f"{res_u['engine']} · {res_u['width']}×{res_u['height']} · {res_u['gen_s']}s"
+                                        yield ev(type="image", url=generated_img_url, prompt=generated_img_prompt, meta=meta)
+                                        result_text = f"Image upscaled to {res_u['width']}×{res_u['height']} ({scale}× HD in {res_u['gen_s']}s) and displayed to the user."
+                                    else:
+                                        result_text = f"Upscale failed: {res_u['error']}"
                         elif fn_name == "list_conversations":
                             yield ev(type="activity", label="💬 Checking other conversations…", pct=None)
                             yield ev(type="tool", name="list_conversations", label="Listed conversations")

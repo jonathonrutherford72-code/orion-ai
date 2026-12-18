@@ -888,23 +888,45 @@ $("filesBtn").onclick = async () => {
   await updateSettings({ local_files: next });
   addMsg("sys", next ? "Local tools enabled (read auto · write/edit/execute asks your permission)." : "Local file & command tools disabled.");
 };
-$("widgetBtn").onclick = async () => {
+function applyWidgetBtnState(running) {
   const btn = $("widgetBtn");
+  if (!btn) return;
+  btn.classList.toggle("on", !!running);
+  btn.textContent = running ? "🦅 RAVEN ●" : "🦅 RAVEN WIDGET";
+}
+async function syncWidgetButton() {
   try {
     const st = await (await fetch("/api/widget/status")).json();
-    if (st.running) {
+    applyWidgetBtnState(!!st.running);
+    return !!st.running;
+  } catch {
+    return false;
+  }
+}
+setInterval(() => {
+  const btn = $("widgetBtn");
+  if (btn && btn.classList.contains("on")) syncWidgetButton();
+}, 3000);
+window.addEventListener("focus", () => { syncWidgetButton(); });
+
+$("widgetBtn").onclick = async () => {
+  const btn = $("widgetBtn");
+  const wasOn = btn.classList.contains("on");
+  try {
+    const running = await syncWidgetButton();
+    if (running || wasOn) {
       await fetch("/api/widget/stop", { method: "POST" });
-      btn.classList.remove("on");
-      btn.textContent = "🦅 RAVEN WIDGET";
+      applyWidgetBtnState(false);
       addMsg("sys", "Raven desktop companion dismissed.");
     } else {
       const r = await fetch("/api/widget/start", { method: "POST" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      btn.classList.add("on");
-      btn.textContent = "🦅 RAVEN ●";
+      applyWidgetBtnState(true);
       addMsg("sys", "Summoned Raven desktop companion (choose Always-on-Top in the prompt; click the Raven to talk or right-click to let it see your screen).");
+      setTimeout(syncWidgetButton, 2500);
     }
   } catch (err) {
+    applyWidgetBtnState(false);
     addMsg("err", "Raven widget error: " + err.message);
   }
 };
@@ -959,6 +981,7 @@ $("clearBtn").onclick = async () => {
     if (j.images_removed) extra.push(`${j.images_removed} image${j.images_removed > 1 ? "s" : ""}`);
     addMsg("sys", `Cleared ${label}` + (extra.length ? ` (${extra.join(", ")} removed).` : "."));
     await loadChats();
+  syncWidgetButton();
   } catch (err) {
     addMsg("err", "Clear chat error: " + err.message);
   }
@@ -1039,6 +1062,7 @@ function renderChatList() {
           }
         }
         await loadChats();
+  syncWidgetButton();
       };
       inp.onclick = (ev) => ev.stopPropagation();
       inp.onkeydown = (ev) => {
@@ -1588,6 +1612,7 @@ async function sendMessage(text, mode) {
                           : ev.name === "search_chronicle" ? "Recalling chronicle..."
                           : ev.name === "set_proactive_mode" ? "Updating proactive mode..."
                           : ev.name === "launch_comfyui" ? "Controlling ComfyUI..."
+                          : ev.name === "upscale_image" ? "Upscaling image (Real-ESRGAN)..."
                           : ev.name === "run_command" ? "Running command..." : "Searching web...";
           const toolIcon = ev.name === "fetch_webpage" ? "🌐 "
                          : ev.name === "vision_review" ? "👁️ "
@@ -1604,6 +1629,7 @@ async function sendMessage(text, mode) {
                          : ev.name === "search_chronicle" ? "📜 "
                          : ev.name === "set_proactive_mode" ? "⚡ "
                          : ev.name === "launch_comfyui" ? "🧩 "
+                         : ev.name === "upscale_image" ? "✨ "
                          : ev.name === "run_command" ? "⚡ "
                          : ev.name === "denied" ? "🚫 " : "🔍 ";
           setState("thinking", toolState);
@@ -2005,6 +2031,7 @@ setInterval(runProactivePulse, 30000);
   await loadModels();
   await refreshMemory();
   await loadChats();
+  syncWidgetButton();
   const histUrl = activeChatId ? `/api/history?chat_id=${encodeURIComponent(activeChatId)}` : "/api/history";
   const hist = await (await fetch(histUrl)).json();
   renderMessagesList(hist.messages || []);
